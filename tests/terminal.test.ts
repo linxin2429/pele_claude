@@ -33,9 +33,20 @@ test('只把闭合的 Mermaid 源码传给渲染器，重排时复用结果', as
     expect(picture?.props.columns).toBe(columns - 6)
     expect(picture?.props.source).toEqual({ png })
     expect((await ui.find({ type: 'Link' }))?.props.href).toBe(url)
+    // 默认同时保留 Claude Code 原样绘制的 Mermaid 代码块。
+    expect(await ui.keepsBeneath()).toBe(true)
     await ui.unmount()
   }
   expect(calls).toEqual([block.props.source])
+})
+
+test('关闭 showSource 后只显示渲染图和链接', { options: { showSource: false } }, async ($, on) => {
+  on('process.run', () => diagram('light'))
+  const ui = await $.ui.mount(block)
+  expect((await ui.find({ type: 'Image' }))?.props.source).toEqual({ png })
+  expect((await ui.find({ type: 'Link' }))?.props.href).toBe('file:///tmp/light/diagram.svg')
+  expect(await ui.keepsBeneath()).toBe(false)
+  await ui.unmount()
 })
 
 test('恢复主题、切换、导入路径含空格的主题和移除，原图按主题重绘', async ($, on) => {

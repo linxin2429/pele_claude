@@ -121,7 +121,8 @@ function imageSize(width, height, viewport) {
   }
 }
 
-export function register(on) {
+export function register(on, options) {
+  const { showSource } = options
   on('session.start', async ($, e, next) => {
     if (e.surface === 'terminal') {
       try {
@@ -159,6 +160,8 @@ export function register(on) {
       return Box({
         flexDirection: 'column',
         children: [
+          // 源码由 Claude Code 原样绘制，终端选择复制时与普通代码块一致。
+          ...(showSource ? [await next(e)] : []),
           Image({
             source: { png },
             alt: `Mermaid · ${type}`,

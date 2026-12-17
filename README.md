@@ -1,6 +1,6 @@
 # Pele Mermaid
 
-在 Claude Code 终端对话中自动显示 [Pele](https://github.com/obsidianmd/pele) 渲染的 Mermaid 图。支持图片的终端直接显示图，所有终端都会显示本地 SVG 链接。
+在 Claude Code 终端对话中自动显示 [Pele](https://github.com/obsidianmd/pele) 渲染的 Mermaid 图。默认先显示 Mermaid 源码，再显示渲染图。支持图片的终端直接显示图，所有终端都会显示本地 SVG 链接。
 
 **`/copy` 保留原文。** 选择完整回复会复制前后文字、Markdown 围栏和 Mermaid 源码。选择单个代码块会复制其中的源码。图片和临时文件路径都不会混入复制结果。
 
@@ -32,6 +32,10 @@ flowchart LR
 
 修复后重新测试。
 ````
+
+## 源码显示
+
+`showSource` 默认开启，渲染图上方保留原样的 Mermaid 代码块，可以直接用鼠标选择复制源码。在 `/config` 中关闭「同时显示 Mermaid 源码」后只显示图和 SVG 链接，修改后插件自动重新加载。该值保存在 `settings.json` 的 `pluginConfigs` 中，所有会话共用。渲染失败时始终显示源码。
 
 ## 图表主题
 
