@@ -1,0 +1,18 @@
+{
+  "name": "pele-mermaid",
+  "version": "1.0.0",
+  "description": "用 Pele 在 Claude Code 终端对话中渲染 Mermaid 图，并提供本地 SVG 和 PNG 链接。",
+  "author": { "name": "Pele Mermaid contributors" },
+  "license": "MIT",
+  "types": "./hooks/state.d.ts",
+  "userConfig": {
+    "showSource": {
+      "type": "boolean",
+      "title": "同时显示 Mermaid 源码",
+      "description": "开启时在渲染图上方保留 Mermaid 代码块，便于在终端中选择复制。",
+      "default": true
+    }
+  },
+  "network": { "hosts": [] },
+  "keywords": ["mermaid", "pele", "svg", "terminal"]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "ocean",
+  "base": "nord",
+  "colors": {
+    "--pele-bg": "#102434",
+    "--pele-surface": "#17384e",
+    "--pele-border": "#4286a1",
+    "--pele-fg": "#ecfeff",
+    "--pele-line": "#78dce8",
+    "--pele-series-1": "#38bdf8"
+  }
+}
