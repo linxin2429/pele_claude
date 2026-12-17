@@ -12,7 +12,7 @@ fi
 mkdir -p "$dest/.claude-plugin" "$dest/hooks" "$dest/bin" "$dest/vendor/pele" \
     "$dest/palettes" "$dest/docs/previews"
 cp .claude-plugin/plugin.json "$dest/.claude-plugin/"
-cp hooks/hooks.json hooks/register.js hooks/state.d.ts "$dest/hooks/"
+cp hooks/hooks.json hooks/register.js hooks/diagrams.js hooks/state.d.ts "$dest/hooks/"
 cp scripts/pele-render.sh "$dest/bin/pele-render"
 cp "$@" "$dest/bin/"
 chmod 755 "$dest/bin/"*

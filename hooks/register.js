@@ -1,3 +1,5 @@
+import { diagnostic, history, imageSize, plainText, saveRequest } from './diagrams.js'
+
 const darkThemes = ['github', 'gruvbox', 'tokyo', 'nord', 'flexoki']
 const builtins = ['native', 'flexoki-light', ...darkThemes]
 // 与 src/theme.rs 的导入校验一致。仅带参数的子命令仍可作为主题名称。
@@ -5,6 +7,7 @@ const reserved = new Set([...builtins, 'light', 'list', 'load', 'remove', 'sourc
 const initial = { current: 'light', custom: [] }
 const storeKey = 'themes'
 const viewState = { plugin: 'pele-mermaid', key: 'view' }
+const numbersState = { plugin: 'pele-mermaid', key: 'numbers' }
 // 同时运行的渲染进程上限。单图峰值约 57 MiB，多图同时出现时排队。
 const maxRenders = 4
 const maxEntries = 32
@@ -16,7 +19,18 @@ let running = 0
 const waiting = []
 
 function newSession() {
-  return { pending: new Map(), completed: new Map(), bytes: 0, view: 'fit' }
+  return { pending: new Map(), completed: new Map(), bytes: 0, view: 'fit', nextId: 1 }
+}
+
+async function initialize($, current) {
+  // ui.render 不能写宿主状态。加载时预留一段编号，意外热重载也不会从 1 重新分配。
+  const { value: first = 1, version } = await $.state.get(numbersState)
+  const { isSet } = await $.state.set(numbersState, first + 1_000_000, { ifVersion: version })
+  if (!isSet) throw new Error('图号分配冲突，请重新加载插件')
+  current.nextId = first
+  const selected = selection(settings(await $.store.get(storeKey)))
+  if ((await $.state.get(viewState)).value === 'readable') current.view = 'readable'
+  if (session === current) active = selected
 }
 
 // 兼容旧版允许的同名快照。只在下一次成功保存设置时写入新名称。
@@ -46,28 +60,8 @@ function selection({ current, custom }) {
   return { name: current, args, key: JSON.stringify(args) }
 }
 
-function plainText(value) {
-  return String(value)
-    .replace(/\x1b\][^\x1b\x07]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-    .replace(/\r\n?/g, '\n').replace(/\t/g, '    ')
-    .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
-}
-
 function errorText(error) {
   return plainText(error.message ?? error).replace(/\n+/g, ' ').slice(0, 600)
-}
-
-function diagnostic(error) {
-  const message = plainText(error.message ?? error).trimEnd()
-  const line = message.match(/^(?:Error: )?Parse error on line (\d+):/)
-  let hint = ''
-  if (line) hint = `请检查第 ${line[1]} 行附近的 Mermaid 语法。`
-  else if (/^(?:Error: )?No diagram type detected/.test(message)) hint = '未识别图表类型，请检查开头的声明。'
-  else if (/^(?:Error: )?Mermaid input exceeds the 20000 character limit/.test(message)) {
-    hint = '请把图表源码缩短到 20,000 个字符以内。'
-  }
-  const text = hint ? `${message}\n${hint}` : message
-  return text.length <= 2048 ? text : text.slice(0, 2047) + '…'
 }
 
 async function limited(task) {
@@ -108,6 +102,7 @@ async function runRenderer($, args, source, needed) {
 }
 
 async function sourceCommand($, value) {
+  if (value && value !== 'on' && value !== 'off') throw new Error('用法 /pele source on|off')
   // 宿主可在 provider.plugin 或设置键中附加 @skills-dir、@marketplace 来源。
   const row = (await $.config.list())
     .find(item => item.provider.plugin.split('@')[0] === $.plugin.name && item.key.endsWith('.showSource'))
@@ -156,6 +151,8 @@ async function themeCommand($, args) {
       '/pele <名称> 切换  ·  /pele load <路径.json> 导入并使用  ·  /pele remove <名称> 移除',
       '/pele source on|off 显示或隐藏图上方的 Mermaid 源码',
       `/pele view readable|fit 纵向滚动或适应一屏（当前 ${session.view}） · /pele view refresh 刷新当前配色的图片`,
+      '/pele history list 列出本会话的图 · /pele history find 关键词 搜索源码',
+      '/pele save [图号] 路径 保存 .svg、.png 或 .mmd，不覆盖已有文件',
     ].join('\n')
   }
 
@@ -209,14 +206,15 @@ function remember(key, entry) {
 
 function request($, theme, source, key) {
   const pending = session.pending
-  const job = { theme: theme.key }
+  // 按首次请求顺序预留编号，只有成功的结果可查找，淘汰和失败均不复用旧号。
+  const job = { theme: theme.key, id: session.nextId++ }
   pending.set(key, job)
   const needed = () => session.pending === pending && pending.get(key) === job && active.key === theme.key
   job.promise = limited(async () => {
     try {
       if (!needed()) return
       const diagram = await runRenderer($, theme.args, source, needed)
-      if (needed()) return remember(key, { theme, source, diagram })
+      if (needed()) return remember(key, { theme, source, diagram, id: job.id })
     } catch (error) {
       if (!needed()) return
       if (!error.isDiagramError) throw error
@@ -230,6 +228,7 @@ function request($, theme, source, key) {
 
 async function renderDiagram($, source) {
   const current = session
+  if (current.ready) await current.ready
   while (current === session) {
     const theme = active
     if (theme.error) throw new Error(theme.error)
@@ -248,19 +247,31 @@ async function renderDiagram($, source) {
     }
     if (!entry || theme !== active || current !== session) continue
     if (entry.error) throw entry.error
-    return entry.diagram
+    return entry
   }
   throw new Error('原会话已结束')
 }
 
-function imageSize(width, height, viewport) {
-  // 以 8 × 16 像素的字符格估算尺寸，为消息缩进和链接留出空间。
-  const maxCols = Math.max(1, Math.min(255, (viewport?.columns ?? 80) - 6))
-  const maxRows = session.view === 'readable' ? 255 : Math.max(1, Math.min(255, (viewport?.rows ?? 30) - 6))
-  const scale = Math.min(1, maxCols * 8 / width, maxRows * 16 / height)
-  return {
-    columns: Math.max(1, Math.round(width * scale / 8)),
-    rows: Math.max(1, Math.round(height * scale / 16)),
+async function saveCommand($, args) {
+  const { entry, path, input } = saveRequest(session, args)
+  // 取得平台信息期间可能发生淘汰或切换会话，启动保存进程前再次核对。
+  const result = await runRenderer($, ['--save', path], JSON.stringify(input), () => {
+    if (saveRequest(session, args).entry !== entry) throw new Error(`图 ${entry.id} 已失效`)
+    return true
+  })
+  if (!result?.path) throw new Error('未收到保存结果，请先核对目标文件')
+  return `已保存图 ${entry.id} · ${plainText(result.path)}`
+}
+
+function command($, args) {
+  if (args === 'source') return sourceCommand($)
+  const sub = args.match(/^(\S+)\s+(.+)$/)
+  switch (sub?.[1]) {
+    case 'source': return sourceCommand($, sub[2])
+    case 'view': return viewCommand($, sub[2])
+    case 'history': return history(session, sub[2])
+    case 'save': return saveCommand($, sub[2])
+    default: return themeCommand($, args)
   }
 }
 
@@ -270,15 +281,14 @@ export function register(on, options) {
   on('session.start', async ($, e, next) => {
     if (e.surface === 'terminal') {
       session = newSession()
-      try {
-        active = selection(settings(await $.store.get(storeKey)))
-        if ((await $.state.get(viewState)).value === 'readable') session.view = 'readable'
-      } catch (error) {
-        active = { error: errorText(error) }
-      }
+      const current = session
+      current.ready = initialize($, current).catch(error => {
+        if (current === session) active = { error: errorText(error) }
+      })
+      await current.ready
       await $.command.register({
-        name: 'pele', description: '设置 Mermaid 主题、源码和视图，刷新图片',
-        argumentHint: '[名称 | load 路径.json | remove 名称 | source on|off | view readable|fit|refresh]',
+        name: 'pele', description: '查找和保存 Mermaid 图，设置主题、源码和视图',
+        argumentHint: '[名称 | load | remove | source | view | history list|find | save [图号] 路径]',
       })
     }
     return next(e)
@@ -287,19 +297,18 @@ export function register(on, options) {
   on('session.end', async ($, e, next) => {
     // /clear 和窗口内恢复其他会话不会再次触发 session.start。
     session = newSession()
-    if (e.reason === 'clear' || e.reason === 'resume') await $.state.set(viewState, 'fit')
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      await $.state.set(viewState, 'fit')
+      await $.state.set(numbersState, 1_000_001)
+    }
     return next(e)
   })
 
   on('command.run', { command: 'pele' }, async ($, e) => {
-    if (changing) return { text: '主题操作进行中，请稍后重试', isTextDisplayOnly: true }
+    if (changing) return { text: 'Pele 操作进行中，请稍后重试', isTextDisplayOnly: true }
     changing = true
-    const args = e.args.trim()
-    const source = args.match(/^source(?:\s+(on|off))?$/)
-    const view = args.match(/^view\s+(.+)$/)
     try {
-      const text = source ? await sourceCommand($, source[1])
-        : view ? await viewCommand($, view[1]) : await themeCommand($, args)
+      const text = await command($, e.args.trim())
       return { text, isTextDisplayOnly: true }
     } catch (error) {
       return { text: `Pele 操作失败 · ${errorText(error)}`, isTextDisplayOnly: true }
@@ -314,8 +323,9 @@ export function register(on, options) {
 
     const { Box, Image, Link, Text } = $.ui.resolve(e)
     try {
-      const { png, width, height, type, url, pngUrl, warning } = await renderDiagram($, source)
-      const size = imageSize(width, height, e.viewport)
+      const { id, diagram } = await renderDiagram($, source)
+      const { png, width, height, type, url, pngUrl, warning } = diagram
+      const size = imageSize(width, height, e.viewport, session.view)
       return Box({
         flexDirection: 'column',
         children: [
@@ -328,6 +338,7 @@ export function register(on, options) {
             ...size,
           }),
           Text({ children: [
+            `图 ${id} · `,
             ...(width > size.columns * 8 + 4 ? ['缩略图 · '] : []),
             Link({ href: url, label: '查看原图（SVG）' }),
             ' · ',

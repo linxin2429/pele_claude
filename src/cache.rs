@@ -52,8 +52,12 @@ fn output_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn name(data: &[u8], ext: &str) -> String {
-    format!("{:.32}.{ext}", format!("{:x}", Sha256::digest(data)))
+fn digest(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+fn name(hash: &str, ext: &str) -> String {
+    format!("{hash:.32}.{ext}")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,14 +87,18 @@ fn contents(mut file: &File) -> Result<Vec<u8>> {
 
 struct Published {
     path: PathBuf,
+    hash: String,
     // 从文件可见之前到标准输出交付结束始终持有共享锁，允许其他进程复用。
     file: File,
     created: Option<Stamp>,
 }
 
 impl Published {
-    fn url(&self) -> Result<Url> {
-        Url::from_file_path(&self.path).map_err(|_| anyhow!("临时目录必须是绝对路径"))
+    fn link(&self) -> Result<Link<'_>> {
+        Ok(Link {
+            url: Url::from_file_path(&self.path).map_err(|_| anyhow!("临时目录必须是绝对路径"))?,
+            hash: &self.hash,
+        })
     }
 
     fn rollback(self) -> Result<()> {
@@ -114,7 +122,8 @@ fn touch(file: &File) -> Result<()> {
 }
 
 fn publish(dir: &Path, data: &[u8], ext: &str) -> Result<Published> {
-    let path = dir.join(name(data, ext));
+    let hash = digest(data);
+    let path = dir.join(name(&hash, ext));
     // 处理打开前恰好被回收、提交前恰好被发布两种竞争。
     for _ in 0..3 {
         match open_regular(&path, true) {
@@ -140,6 +149,7 @@ fn publish(dir: &Path, data: &[u8], ext: &str) -> Result<Published> {
                 touch(&file)?;
                 return Ok(Published {
                     path,
+                    hash,
                     file,
                     created: None,
                 });
@@ -156,6 +166,7 @@ fn publish(dir: &Path, data: &[u8], ext: &str) -> Result<Published> {
             Ok(file) => {
                 return Ok(Published {
                     path,
+                    hash,
                     file,
                     created: Some(created),
                 });
@@ -186,7 +197,7 @@ fn matches_contents(path: &Path, file: &File) -> Result<bool> {
         "svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-"#,
         _ => b"\x89PNG\r\n\x1a\n",
     };
-    Ok(data.starts_with(signature) && path.ends_with(name(&data, ext)))
+    Ok(data.starts_with(signature) && path.ends_with(name(&digest(&data), ext)))
 }
 
 /// 先移到独占目录，再核对实际移入的对象。即使在改名前一刻被替换，也不删除替身。
@@ -278,13 +289,39 @@ fn prune(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn deliver(svg: &[u8], png: &[u8], send: impl FnOnce(Url, Url) -> Result<()>) -> Result<()> {
+pub struct Link<'a> {
+    pub url: Url,
+    pub hash: &'a str,
+}
+
+/// 只读取指定格式交付时的那份缓存。校验与保存共用这次读取的字节。
+pub fn read_image(url: &str, hash: &str, ext: &str) -> Result<Vec<u8>> {
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "缺少有效的图片内容校验值"
+    );
+    let path = output_dir()?.join(name(hash, ext));
+    let expected = Url::from_file_path(&path).map_err(|_| anyhow!("临时目录必须是绝对路径"))?;
+    ensure!(url == expected.as_str(), "原图链接与缓存路径或格式不符");
+    let file = open_regular(&path, false).context("原图链接已失效或不可读，请刷新后重新选图")?;
+    file.try_lock_shared().context("原图正在清理，请重试")?;
+    private_id(&file)?;
+    let data = contents(&file)?;
+    ensure!(digest(&data) == hash, "原图内容已变化，未保存");
+    Ok(data)
+}
+
+pub fn deliver(
+    svg: &[u8],
+    png: &[u8],
+    send: impl FnOnce(Link<'_>, Link<'_>) -> Result<()>,
+) -> Result<()> {
     let dir = output_dir()?;
     let mut files = Vec::with_capacity(2);
     let result = (|| {
         files.push(publish(&dir, svg, "svg")?);
         files.push(publish(&dir, png, "png")?);
-        send(files[0].url()?, files[1].url()?)
+        send(files[0].link()?, files[1].link()?)
     })();
     if let Err(mut err) = result {
         for file in files {

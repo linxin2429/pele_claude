@@ -10,6 +10,7 @@ use rquickjs::{CatchResultExt, CaughtError, Context, Object, Runtime};
 use serde_json::json;
 
 mod cache;
+mod export;
 mod files;
 mod theme;
 
@@ -199,8 +200,9 @@ fn deliver(drawn: Drawn) -> Result<()> {
     cache::deliver(drawn.svg.as_bytes(), &drawn.png, |svg, png| {
         let response = json!({
             "type": drawn.kind, "width": drawn.width, "height": drawn.height,
-            "png": STANDARD.encode(&drawn.png), "url": svg.as_str(),
-            "pngUrl": png.as_str(), "warning": drawn.warning,
+            "png": STANDARD.encode(&drawn.png), "url": svg.url.as_str(),
+            "pngUrl": png.url.as_str(), "warning": drawn.warning,
+            "svgSha256": svg.hash, "pngSha256": png.hash,
         });
         let mut out = io::stdout().lock();
         serde_json::to_writer(&mut out, &response)?;
@@ -210,7 +212,19 @@ fn deliver(drawn: Drawn) -> Result<()> {
 }
 
 fn run() -> Result<(), Failure> {
-    let Some(theme) = theme::from_args().map_err(Failure::other)? else {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|s| {
+            s.into_string()
+                .map_err(|_| Failure::other(anyhow!("命令参数必须为 UTF-8")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if let [flag, path] = args.as_slice()
+        && flag == "--save"
+    {
+        return export::save(path).map_err(Failure::other);
+    }
+    let Some(theme) = theme::from_args(&args).map_err(Failure::other)? else {
         return Ok(());
     };
     let mut source = String::new();

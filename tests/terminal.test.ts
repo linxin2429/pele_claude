@@ -26,7 +26,8 @@ const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwM
 const diagram = (name: string, extra: object = {}) => ({
   value: { ...complete, exitCode: 0, stderr: '', stdout: JSON.stringify({
     png, type: 'flowchart', width: 640, height: 320, url: `file:///tmp/${name}/diagram.svg`,
-    pngUrl: `file:///tmp/${name}/diagram.png`, warning: null, ...extra,
+    pngUrl: `file:///tmp/${name}/diagram.png`, svgSha256: 'a'.repeat(64),
+    pngSha256: 'b'.repeat(64), warning: null, ...extra,
   }) },
 })
 const failure = (exitCode: number, stderr: string) =>
@@ -192,6 +193,132 @@ test('会话视图经插件重载保留，清空对话后恢复 fit', async ($, 
   expect((await run('')).text).toMatch(/当前 readable/)
   await $.session.end({ reason: 'clear', sessionId: 'old', resume: { id: 'old' } })
   expect((await run('')).text).toMatch(/当前 fit/)
+})
+
+test('图号按首次请求分配，逆序完成、重排和换色后仍能按号搜索和保存', async ($, on) => {
+  const order = 'flowchart TD\r\n  A[客户 订单] --> B[提交]  \r\n'
+  const stock = 'sequenceDiagram\n  用户->>商家: 库存'
+  const saves: unknown[] = []
+  let ready!: () => void
+  let finish!: () => void
+  const started = new Promise<void>(resolve => { ready = resolve })
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  let renders = 0
+  on('store.get', () => ({ value: undefined, version: 0 }))
+  on('store.set', () => ({ value: { isSet: true, version: 1 } }))
+  on('process.run', async (_, e) => {
+    if (e.argv[1] === '--save') {
+      saves.push([e.argv.slice(1), JSON.parse(e.init?.stdin ?? '')])
+      return { value: { ...complete, exitCode: 0, stderr: '', stdout: JSON.stringify({ path: e.argv[2] }) } }
+    }
+    renders++
+    if (e.init?.stdin === order && e.argv.length === 1) {
+      ready()
+      await pending
+    }
+    if (e.init?.stdin === stock) return diagram('stock', { type: 'sequence' })
+    return diagram(e.argv[2] ?? 'order')
+  })
+  const run = (args: string) => $.command.run({ command: 'pele', args })
+  const draw = (source: string, columns = 80) =>
+    $.ui.mount({ ...block, viewport: { columns, rows: 40 }, props: { ...block.props, source } })
+  const first = draw(order)
+  await started
+  const second = await draw(stock)
+  const ambiguous = await run('save 抢先完成.svg')
+  finish()
+  const late = await first
+  expect(ambiguous.text).toMatch(/正在渲染/)
+  expect(await late.find({ type: 'Text', text: /图 1/ })).toBeDefined()
+  expect(await second.find({ type: 'Text', text: /图 2/ })).toBeDefined()
+  await late.unmount()
+  await second.unmount()
+  const resize = await draw(order, 120)
+  expect(await resize.find({ type: 'Text', text: /图 1/ })).toBeDefined()
+  await resize.unmount()
+  await run('github')
+  const changed = await draw(order)
+  expect(await changed.find({ type: 'Text', text: /图 3/ })).toBeDefined()
+  await changed.unmount()
+  const list = await run('history list')
+  expect(list.isTextDisplayOnly).toBe(true)
+  expect(list.text).toMatch(/图 1.*flowchart.*native.*客户 订单.*\n图 2.*sequence.*native.*库存.*\n图 3.*flowchart.*github.*客户 订单/)
+  const found = await run('history find 客户 订单')
+  expect(found.text).toMatch(/图 1.*\n图 3/)
+  expect(found.text).not.toMatch(/库存/)
+  expect((await run('history find 无结果')).text).toMatch(/未找到/)
+  expect((await run('save 图示.svg')).text).toMatch(/图 1.*图 2.*图 3/)
+  expect((await run('save 99 不存在.svg')).text).toMatch(/失效/)
+  expect((await run('save -1 other.svg')).text).toMatch(/正整数/)
+  expect((await run('save 2 bad.txt')).text).toMatch(/\.svg.*\.png.*\.mmd/)
+  expect(saves).toHaveLength(0)
+  for (const args of ['1 docs/系统 架构.svg', '2 库 存.png', '3 /tmp/订单.svg', '1 客户 原文.mmd']) {
+    const saved = await run('save ' + args)
+    expect(saved.text).toMatch(/已保存/)
+    expect(saved.isTextDisplayOnly).toBe(true)
+  }
+  expect(saves).toEqual([
+    [['--save', 'docs/系统 架构.svg'], { url: 'file:///tmp/order/diagram.svg', sha256: 'a'.repeat(64) }],
+    [['--save', '库 存.png'], { url: 'file:///tmp/stock/diagram.png', sha256: 'b'.repeat(64) }],
+    [['--save', '/tmp/订单.svg'], { url: 'file:///tmp/github/diagram.svg', sha256: 'a'.repeat(64) }],
+    [['--save', '客户 原文.mmd'], { source: order }],
+  ])
+  expect(renders).toBe(3)
+})
+
+test('只有成功且未淘汰的图可用，唯一目标可简写，失败不改存或重画', async ($, on) => {
+  const saved: string[] = []
+  let renders = 0
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('process.run', (_, e) => {
+    if (e.argv[1] === '--save') {
+      saved.push(e.argv[2])
+      if (e.argv[2].endsWith('.png')) return failure(1, '图片已失效')
+      return { value: { ...complete, exitCode: 0, stderr: '', stdout: JSON.stringify({ path: e.argv[2] }) } }
+    }
+    renders++
+    return e.init?.stdin === 'bad' ? failure(2, 'syntax') : diagram('one')
+  })
+  const run = (args: string) => $.command.run({ command: 'pele', args })
+  const draw = async (source: string) => {
+    const ui = await $.ui.mount({ ...block, props: { ...block.props, source } })
+    await ui.unmount()
+  }
+  expect((await run('history list')).text).toMatch(/暂无/)
+  await draw('flowchart TD\n A[第一张]')
+  await draw('bad')
+  expect((await run('save 唯一目标.png')).text).toMatch(/图片已失效/)
+  expect((await run('save 中文 路径.mmd')).text).toMatch(/已保存/)
+  expect(renders).toBe(2)
+  for (let i = 0; i < 31; i++) await draw(`graph LR\n A-->B${i}`)
+  expect((await run('history list')).text).not.toMatch(/第一张|syntax/)
+  expect((await run('save 1 old.mmd')).text).toMatch(/失效/)
+  await draw('flowchart TD\n A[第一张]')
+  expect((await run('history find 第一张')).text).not.toMatch(/图 1\b/)
+  await $.session.end({ reason: 'clear', sessionId: 'old', resume: { id: 'old' } })
+  expect((await run('history list')).text).toMatch(/暂无/)
+  expect((await run('save 隔离.svg')).text).toMatch(/暂无/)
+  expect(saved).toEqual(['唯一目标.png', '中文 路径.mmd'])
+})
+
+test('插件热重载不能把上一轮图号交给另一张图', async ($, on) => {
+  on('session.start', () => ({ cwd: '/work' }))
+  on('command.register', () => ({ value: undefined }))
+  on('store.get', () => ({ value: undefined }))
+  const started = () => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  let renders = 0
+  on('process.run', () => diagram(String(++renders)))
+  const draw = async (source: string) => {
+    const ui = await $.ui.mount({ ...block, props: { ...block.props, source } })
+    await ui.unmount()
+  }
+  await started()
+  await draw('graph LR\n A-->B')
+  await started()
+  await draw('graph LR\n X-->Y')
+  const saved = await $.command.run({ command: 'pele', args: 'save 1 wrong.mmd' })
+  expect(saved.text).toMatch(/失效/)
+  expect(renders).toBe(2)
 })
 
 test('恢复主题、切换、导入路径含空格的主题和移除，原图按主题重绘', async ($, on) => {

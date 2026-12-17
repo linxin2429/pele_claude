@@ -80,6 +80,22 @@ fn rendered(dir: &Path, source: &str) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+fn image_request(result: &Value, ext: &str) -> Value {
+    let url = if ext == "svg" {
+        &result["url"]
+    } else {
+        &result["pngUrl"]
+    };
+    let bytes = fs::read(file_path(url)).unwrap();
+    let hash = format!("{:x}", Sha256::digest(bytes));
+    assert_eq!(result[format!("{ext}Sha256")], hash);
+    serde_json::json!({ "url": url, "sha256": hash })
+}
+
+fn save(dir: &Path, path: &str, request: &Value) -> Output {
+    invoke_with(dir, &request.to_string(), Stdio::piped(), &["--save", path])
+}
+
 fn draw(source: &str) -> (Value, String) {
     draw_with(source, &[])
 }
@@ -381,6 +397,154 @@ fn preserves_label_text_and_escapes_xml() {
     let (data, svg) = draw("sequenceDiagram\n Alice->>Bob: var(--_fg) & hello");
     assert_eq!(data["type"], "sequence");
     assert!(svg.contains("var(--_fg) &amp; hello"));
+}
+
+#[test]
+fn saves_the_selected_images_and_original_source_without_redrawing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "flowchart LR\r\n  A[中文 订单] --> B[完成]  \r\n";
+    let result = rendered(dir.path(), source);
+    let path = dir.path().join("图 文");
+    fs::create_dir(&path).unwrap();
+    for ext in ["svg", "png"] {
+        let request = image_request(&result, ext);
+        let name = format!("图 文/订单 原图.{ext}");
+        let out = save(dir.path(), &name, &request);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let receipt = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        assert_eq!(receipt["path"], name);
+        let original = file_path(&request["url"]);
+        assert_eq!(
+            fs::read(dir.path().join(&name)).unwrap(),
+            fs::read(&original).unwrap()
+        );
+        let mut wrong_hash = request.clone();
+        let mut digest = request["sha256"].as_str().unwrap().to_owned();
+        let last = digest.pop().unwrap();
+        digest.push(if last == '0' { '1' } else { '0' });
+        wrong_hash["sha256"] = digest.into();
+        let target = format!("图 文/changed.{ext}");
+        let failed = save(dir.path(), &target, &wrong_hash);
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(!dir.path().join(&target).exists());
+        fs::write(&original, b"changed").unwrap();
+        let failed = save(dir.path(), &target, &request);
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("内容"));
+        fs::remove_file(&original).unwrap();
+        let failed = save(dir.path(), &target, &request);
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("失效"));
+        assert!(!original.exists() && !dir.path().join(target).exists());
+    }
+    let mmd = path.join("源码.mmd");
+    let request = serde_json::json!({ "source": source });
+    let out = save(dir.path(), mmd.to_str().unwrap(), &request);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(mmd).unwrap(), source.as_bytes());
+    assert_eq!(path.read_dir().unwrap().count(), 3);
+    assert_eq!(output_dir(dir.path()).read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn rejects_invalid_exports_foreign_files_and_existing_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = rendered(dir.path(), "graph LR\n A-->B");
+    let image = image_request(&result, "svg");
+    let mut foreign = image.clone();
+    let original = file_path(&image["url"]);
+    let copy = dir.path().join(original.file_name().unwrap());
+    fs::copy(original, &copy).unwrap();
+    foreign["url"] = Url::from_file_path(&copy).unwrap().to_string().into();
+    let source = serde_json::json!({ "source": "graph TD\nA-->B" });
+    let target = dir.path().join("exists.svg");
+    fs::write(&target, b"mine").unwrap();
+    for (name, request) in [
+        ("exists.svg", &image),
+        ("other.svg", &foreign),
+        ("absent/f.svg", &image),
+        ("wrong.png", &image),
+        ("wrong.mmd", &image),
+        ("wrong.svg", &source),
+        ("wrong.md", &source),
+    ] {
+        let out = save(dir.path(), name, request);
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+    }
+    assert_eq!(fs::read(&target).unwrap(), b"mine");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 3);
+    fs::remove_file(&target).unwrap();
+    assert!(save(dir.path(), "exists.svg", &image).status.success());
+    assert_eq!(fs::read(target).unwrap(), fs::read(copy).unwrap());
+}
+
+#[test]
+#[cfg(unix)]
+fn refuses_symlink_exports_and_read_only_directories() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let request = serde_json::json!({ "source": "graph LR\n A-->B" });
+    let target = dir.path().join("data.mmd");
+    let other = dir.path().join("user");
+    symlink(&other, &target).unwrap();
+    for exists in [false, true] {
+        if exists {
+            fs::write(&other, b"untouched").unwrap();
+        }
+        let failed = save(dir.path(), "data.mmd", &request);
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(fs::read_link(&target).unwrap(), other);
+        assert_eq!(other.exists(), exists);
+    }
+    assert_eq!(fs::read(&other).unwrap(), b"untouched");
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = save(dir.path(), "locked/test.mmd", &request);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(locked.read_dir().unwrap().count(), 0);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        save(dir.path(), "locked/test.mmd", &request)
+            .status
+            .success()
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn failed_receipt_preserves_the_committed_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = serde_json::json!({ "source": "graph TD\n A-->B" });
+    let full = File::create("/dev/full").unwrap();
+    let failed = invoke_with(
+        dir.path(),
+        &content.to_string(),
+        full.into(),
+        &["--save", "a.mmd"],
+    );
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("已保存"));
+    let retry = save(
+        dir.path(),
+        "a.mmd",
+        &serde_json::json!({ "source": "other" }),
+    );
+    assert_eq!(retry.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.mmd")).unwrap(),
+        "graph TD\n A-->B"
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
 }
 
 #[test]

@@ -93,8 +93,7 @@ fn parse(data: &str, presets: &BTreeMap<String, Colors>) -> Result<CustomTheme> 
     Ok(theme)
 }
 
-pub fn from_args() -> Result<Option<Theme>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+pub fn from_args(args: &[String]) -> Result<Option<Theme>> {
     if args.is_empty() {
         return Ok(Some(Theme::default()));
     }
@@ -102,7 +101,7 @@ pub fn from_args() -> Result<Option<Theme>> {
         serde_json::from_str(include_str!("../palettes/builtins.json"))?;
     // native 的空色板让 Pele 决定默认值。light 是旧命令和主题文件中的别名。
     presets.insert("light".to_owned(), presets["native"].clone());
-    let [flag, arg] = args.as_slice() else {
+    let [flag, arg] = args else {
         bail!("需要 --theme 名称、--theme-json JSON 或 --load-theme 文件");
     };
     match flag.as_str() {
