@@ -9,34 +9,48 @@ use url::Url;
 
 use crate::files::{open_regular, private_id, rename_exclusive};
 
+mod management;
+pub use management::manage;
+
 const KEEP_FILES: usize = 128;
 const MIN_AGE: Duration = Duration::from_secs(60);
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
-fn output_dir() -> Result<PathBuf> {
-    let mut builder = DirBuilder::new();
+fn output_path() -> PathBuf {
     #[cfg(unix)]
     // SAFETY: geteuid 没有前置条件。
-    let uid = unsafe { libc::geteuid() };
-    #[cfg(unix)]
-    let dir = {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-        std::env::temp_dir().join(format!("pele-{uid}"))
-    };
+    let name = format!("pele-{}", unsafe { libc::geteuid() });
     #[cfg(windows)]
-    let dir = std::env::temp_dir().join("pele");
+    let name = "pele";
+    std::env::temp_dir().join(name)
+}
+
+fn output_dir(create: bool) -> Result<Option<PathBuf>> {
+    let dir = output_path();
     ensure!(dir.is_absolute(), "临时目录必须是绝对路径");
-    if let Err(err) = builder.recursive(false).create(&dir)
-        && err.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(err).with_context(|| format!("无法创建 {}", dir.display()));
+    if create {
+        #[cfg(unix)]
+        use std::os::unix::fs::DirBuilderExt;
+        #[cfg(unix)]
+        let result = DirBuilder::new().mode(0o700).create(&dir);
+        #[cfg(windows)]
+        let result = DirBuilder::new().create(&dir);
+        if let Err(err) = result
+            && err.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err).with_context(|| format!("无法创建 {}", dir.display()));
+        }
     }
-    let meta = fs::symlink_metadata(&dir)?;
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(err) if !create && err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     #[cfg(unix)]
     let private = {
         use std::os::unix::fs::MetadataExt;
-        meta.uid() == uid && meta.mode() & 0o077 == 0
+        // SAFETY: geteuid 没有前置条件。
+        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0
     };
     #[cfg(windows)]
     let private = {
@@ -49,7 +63,7 @@ fn output_dir() -> Result<PathBuf> {
         "{} 不是当前用户独占的目录",
         dir.display()
     );
-    Ok(dir)
+    Ok(Some(dir))
 }
 
 fn digest(data: &[u8]) -> String {
@@ -60,7 +74,7 @@ fn name(hash: &str, ext: &str) -> String {
     format!("{hash:.32}.{ext}")
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 struct Stamp {
     id: (u64, u64),
     modified: SystemTime,
@@ -188,6 +202,21 @@ fn extension(path: &Path) -> Option<&str> {
     .then_some(ext)
 }
 
+/// 用户导出的文件不能落在自动清理所管理的路径中。
+pub fn check_export(path: &Path) -> Result<()> {
+    if extension(path).is_some() && output_path().try_exists()? {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure!(
+            parent.canonicalize()? != output_path().canonicalize()?,
+            "请将图片保存到 Pele 临时缓存之外"
+        );
+    }
+    Ok(())
+}
+
 fn matches_contents(path: &Path, file: &File) -> Result<bool> {
     let Some(ext) = extension(path) else {
         return Ok(false);
@@ -300,7 +329,9 @@ pub fn read_image(url: &str, hash: &str, ext: &str) -> Result<Vec<u8>> {
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "缺少有效的图片内容校验值"
     );
-    let path = output_dir()?.join(name(hash, ext));
+    let path = output_dir(false)?
+        .context("原图链接已失效，缓存目录不存在")?
+        .join(name(hash, ext));
     let expected = Url::from_file_path(&path).map_err(|_| anyhow!("临时目录必须是绝对路径"))?;
     ensure!(url == expected.as_str(), "原图链接与缓存路径或格式不符");
     let file = open_regular(&path, false).context("原图链接已失效或不可读，请刷新后重新选图")?;
@@ -316,7 +347,7 @@ pub fn deliver(
     png: &[u8],
     send: impl FnOnce(Link<'_>, Link<'_>) -> Result<()>,
 ) -> Result<()> {
-    let dir = output_dir()?;
+    let dir = output_dir(true)?.context("未创建缓存目录")?;
     let mut files = Vec::with_capacity(2);
     let result = (|| {
         files.push(publish(&dir, svg, "svg")?);

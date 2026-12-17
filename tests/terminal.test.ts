@@ -822,6 +822,194 @@ test('Claude Code 2.1.351 的设置行使用短键和带来源的插件标识', 
   expect((await run('source on')).text).toBe('源码显示 · on')
 })
 
+test('auto 超过 20 行折叠，单图优先，共用图号联动，拒绝全局写入时保留模式',
+  { options: { showSource: false } }, async ($, on) => {
+  let shown = false
+  let writes = 0
+  let renders = 0
+  const code = (lines: number) => [
+    'flowchart TD', ...Array.from({ length: lines - 1 }, (_, i) => `  A${i} --> A${i + 1}`),
+  ].join('\r\n') + '\r\n'
+  on('config.list', () => ({ value: [{
+    key: 'pele-mermaid.showSource', value: shown,
+    provider: { plugin: 'pele-mermaid@skills-dir', tier: 'user' },
+  }] }))
+  on('config.set', (_, e) => {
+    if (++writes === 1) return { deny: '组织策略' }
+    shown = Boolean(e.value)
+    return { value: e.value }
+  })
+  on('process.run', () => diagram('auto-' + ++renders))
+  const run = (args: string) => $.command.run({ command: 'pele', args })
+  expect((await run('source auto')).text).toMatch(/auto.*20/)
+  expect((await run('source')).text).toMatch(/auto.*off/)
+  const mount = (n: number, columns = 80) => $.ui.mount({
+    ...block, viewport: { columns, rows: 30 }, props: { ...block.props, source: code(n) },
+  })
+  const short = await mount(19)
+  const limit = await mount(20)
+  const long = await mount(21)
+  const repeated = await mount(21, 120)
+  expect(await short.keepsBeneath()).toBe(true)
+  expect(await limit.keepsBeneath()).toBe(true)
+  for (const ui of [long, repeated]) {
+    expect(await ui.keepsBeneath()).toBe(false)
+    expect(await ui.find({ type: 'Text', text: /21 行.*\/pele source 3 on/ })).toBeDefined()
+  }
+  expect((await run('source 3 on')).text).toMatch(/图 3.*on.*同/)
+  expect(await long.keepsBeneath()).toBe(true)
+  expect(await repeated.keepsBeneath()).toBe(true)
+  expect((await run('source 1 off')).text).toMatch(/图 1.*off/)
+  expect(await short.keepsBeneath()).toBe(false)
+  expect((await run('source 98 on')).text).toMatch(/失效/)
+  expect((await run('source typo')).text).toMatch(/用法/)
+  expect(writes).toBe(0)
+  expect((await run('source on')).text).toMatch(/组织策略/)
+  expect((await run('source')).text).toMatch(/auto/)
+  expect((await run('source on')).text).toBe('源码显示 · on')
+  expect(await short.keepsBeneath()).toBe(false)
+  expect((await run('source off')).text).toBe('源码显示 · off')
+  expect(await long.keepsBeneath()).toBe(true)
+  expect(await limit.keepsBeneath()).toBe(false)
+  expect((await run('source 3 off')).text).toMatch(/图 3.*off/)
+  expect(await repeated.keepsBeneath()).toBe(false)
+  expect(renders).toBe(3)
+  expect(writes).toBe(3)
+  for (const ui of [short, limit, long, repeated]) await ui.unmount()
+})
+
+test('自动折叠模式下解析失败仍保留完整原代码块', async ($, on) => {
+  on('process.run', () => failure(2, 'Error: Parse error on line 21:'))
+  await $.command.run({ command: 'pele', args: 'source auto' })
+  const source = 'flowchart TD\n' + ' %% 注释\n'.repeat(19) + '  A['
+  const ui = await $.ui.mount({ ...block, props: { ...block.props, source } })
+  expect(await ui.keepsBeneath()).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /第 21 行/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /\/pele source/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('全局开关热重载只交接配色、源码和图片字节均相同的图号与单图开关', async ($, on) => {
+  on('session.start', () => ({ cwd: '/work' }))
+  on('command.register', () => ({ value: undefined }))
+  on('store.get', () => ({ value: { current: 'github', custom: [] } }))
+  on('config.list', () => ({ value: [{
+    key: 'pele-mermaid.showSource', value: false,
+    provider: { plugin: 'pele-mermaid@skills-dir', tier: 'user' },
+  }] }))
+  let deny = true
+  on('config.set', (_, e) => deny ? { deny: '组织策略' } : { value: e.value })
+  let changed = false
+  on('process.run', (_, e) => {
+    expect(e.argv.slice(1)).toEqual(['--theme', 'github'])
+    return diagram('same', changed && e.init?.stdin === 'B' ? { pngSha256: 'c'.repeat(64) } : {})
+  })
+  const run = (args: string) => $.command.run({ command: 'pele', args })
+  const start = () => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const draw = async (source: string) => {
+    const ui = await $.ui.mount({ ...block, props: { ...block.props, source } })
+    const visible = await ui.keepsBeneath()
+    await ui.unmount()
+    return visible
+  }
+  await start()
+  await draw('A')
+  await run('source 1 off')
+  expect((await run('source on')).text).toMatch(/组织策略/)
+  await draw('B')
+  expect((await run('history list')).text).toMatch(/图 2 .*B/)
+  await run('source 2 off')
+  deny = false
+  expect((await run('source on')).text).toBe('源码显示 · on')
+  changed = true
+  await start()
+  expect(await draw('B')).toBe(true)
+  expect(await draw('C')).toBe(true)
+  expect(await draw('A')).toBe(false)
+  const result = (await run('history list')).text
+  expect(result).toMatch(/图 1 .*A/)
+  expect(result).not.toMatch(/图 2 /)
+  expect(result).toMatch(/图 3 .*B/)
+  expect(result).toMatch(/图 4 .*C/)
+})
+
+test('缓存状态与清理预览分开，确认只提交最后一批，报告实际结果与原始原因', async ($, on) => {
+  const actions: string[][] = []
+  const items = [{ file: 'old.png', stamp: 'a' }, { file: 'old.svg', stamp: 'b' }]
+  const success = (value: object) => ({
+    value: { ...complete, exitCode: 0, stderr: '', stdout: JSON.stringify(value) },
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[1] !== '--cache') return diagram('live')
+    actions.push(e.argv.slice(2))
+    if (e.argv[2] === 'clean') {
+      expect(JSON.parse(e.init?.stdin ?? '')).toEqual(items)
+      return success({ removed: 1, skipped: 0, bytes: 123, failures: { count: 1, examples: ['old.svg · 目录只读'] } })
+    }
+    const all = e.argv[3] !== '7200'
+    return success({
+      files: 5, bytes: 950, eligible: all ? 3 : 2, eligibleBytes: all ? 900 : 800,
+      items: all ? [{ file: 'young.svg', stamp: 'c' }, ...items] : items,
+      plannedBytes: all ? 900 : 800, failures: { count: 0, examples: [] },
+    })
+  })
+  const run = (args: string) => $.command.run({ command: 'pele', args: 'cache ' + args })
+  const ui = await $.ui.mount(block)
+  for (const arg of ['clean confirm', 'clean 59s', 'clean 0m', 'clean 2x', 'clean 1h confirm', 'clear']) {
+    expect((await run(arg)).text).toMatch(/失败/)
+  }
+  expect(actions.length).toBe(0)
+  const status = (await run('status')).text
+  expect(status).toMatch(/会话.*1 项/)
+  expect(status).toMatch(/磁盘.*5 个文件.*950 B/)
+  expect(status).toMatch(/可清理.*3 个文件.*900 B/)
+  const first = await run('clean')
+  expect(first.isTextDisplayOnly).toBe(true)
+  expect(first.text).toMatch(/预览.*3 个文件.*900 B/)
+  expect(first.text).toMatch(/链接.*失效/)
+  expect(first.text).toMatch(/\/pele cache clean confirm/)
+  expect((await run('clean 2h')).text).toMatch(/2h.*2 个文件.*800 B/)
+  expect(actions).toEqual([['status'], ['preview', '60'], ['preview', '7200']])
+  const result = await run('clean confirm')
+  expect(result.text).toMatch(/删除 1.*123 B.*失败 1/)
+  expect(result.text).toMatch(/目录只读/)
+  expect((await run('clean confirm')).text).toMatch(/先.*预览/)
+  expect(actions.slice(3)).toEqual([['clean', '7200']])
+  expect((await $.command.run({ command: 'pele', args: 'history list' })).text).toMatch(/图 1/)
+  await ui.unmount()
+})
+
+test('空预览、预览失败、清空会话和确认超时使原清理批次失效', async ($, on) => {
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  let cleaned = 0
+  on('process.run', (_, e) => {
+    if (e.argv[2] === 'clean') {
+      cleaned++
+      return failure(1, 'timeout')
+    }
+    if (e.argv[3] === '120') return failure(1, '权限不足')
+    const empty = e.argv[3] === '86400'
+    return { value: { ...complete, exitCode: 0, stderr: '', stdout: JSON.stringify({
+      items: empty ? [] : [{ file: 'old.svg', stamp: 'b' }], eligible: empty ? 0 : 2,
+      plannedBytes: empty ? 0 : 999, failures: { count: 0, examples: [] },
+    }) } }
+  })
+  const run = (suffix = '') => $.command.run({ command: 'pele', args: 'cache clean' + suffix })
+  expect((await run()).text).toMatch(/分批/)
+  expect((await run(' 1d')).text).toMatch(/没有/)
+  expect((await run(' confirm')).text).toMatch(/先.*预览/)
+  await run()
+  expect((await run(' 2m')).text).toMatch(/权限不足/)
+  expect((await run(' confirm')).text).toMatch(/先.*预览/)
+  await run()
+  await $.session.end({ reason: 'clear', sessionId: 'old', resume: { id: 'old' } })
+  expect((await run(' confirm')).text).toMatch(/先.*预览/)
+  await run()
+  expect((await run(' confirm')).text).toMatch(/timeout.*核对/)
+  expect((await run(' confirm')).text).toMatch(/先.*预览/)
+  expect(cleaned).toBe(1)
+})
+
 base('Windows 会话直接运行 exe 渲染器', async ($, on) => {
   const programs: string[] = []
   on('session.info', () => ({ value: { platform: 'windows' } }))

@@ -1,4 +1,5 @@
-import { diagnostic, history, imageSize, plainText, saveRequest } from './diagrams.js'
+import { cacheCommand } from './cache.js'
+import { byId, diagnostic, history, imageSize, plainText, saveRequest } from './diagrams.js'
 
 const darkThemes = ['github', 'gruvbox', 'tokyo', 'nord', 'flexoki']
 const builtins = ['native', 'flexoki-light', ...darkThemes]
@@ -12,6 +13,8 @@ const numbersState = { plugin: 'pele-mermaid', key: 'numbers' }
 const maxRenders = 4
 const maxEntries = 32
 const maxBytes = 16 * 1024 * 1024
+const foldAfter = 20
+const numberRange = 1_000_000
 let active = selection(initial)
 let session = newSession()
 let changing = false
@@ -19,18 +22,67 @@ let running = 0
 const waiting = []
 
 function newSession() {
-  return { pending: new Map(), completed: new Map(), bytes: 0, view: 'fit', nextId: 1 }
+  return {
+    pending: new Map(), completed: new Map(), bytes: 0, view: 'fit',
+    nextId: 1, restored: new Map(), auto: false,
+  }
 }
 
-async function initialize($, current) {
-  // ui.render 不能写宿主状态。加载时预留一段编号，意外热重载也不会从 1 重新分配。
-  const { value: first = 1, version } = await $.state.get(numbersState)
-  const { isSet } = await $.state.set(numbersState, first + 1_000_000, { ifVersion: version })
+async function reserveIds($, current, value) {
+  const { isSet, version } = await $.state.set(numbersState, value, { ifVersion: current.version })
   if (!isSet) throw new Error('图号分配冲突，请重新加载插件')
-  current.nextId = first
-  const selected = selection(settings(await $.store.get(storeKey)))
+  current.version = version
+  current.reserve = value.first
+}
+
+async function initialize($, current, showSource) {
+  // ui.render 不能写宿主状态。加载时预留一段编号，意外热重载也不会从 1 重新分配。
+  const { value, version } = await $.state.get(numbersState)
+  const first = value?.first ?? 1
+  current.version = version
+  await reserveIds($, current, { first: first + numberRange })
+  const resume = value?.resume && value.resume.shown === showSource ? value.resume : undefined
+  current.nextId = resume?.nextId ?? first
+  current.restored = new Map(resume?.items ?? [])
+  const selected = selection(resume?.theme ?? settings(await $.store.get(storeKey)))
   if ((await $.state.get(viewState)).value === 'readable') current.view = 'readable'
   if (session === current) active = selected
+}
+
+// 宿主重载时只交接图号、显示选择与摘要，不把对话、图片或路径写进宿主状态。
+async function fingerprint(key, diagram) {
+  const data = new TextEncoder().encode(JSON.stringify([key, diagram.svgSha256, diagram.pngSha256]))
+  const bytes = await crypto.subtle.digest('SHA-256', data)
+  return Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2, '0')).join('')
+}
+
+async function prepareReload($, current, shown) {
+  const items = []
+  for (const [key, entry] of [...current.completed]) {
+    if (entry.diagram && entry.theme.key === active.key) {
+      const digest = await fingerprint(key, entry.diagram)
+      if (current.completed.get(key) === entry) items.push([digest, { id: entry.id, choice: entry.choice ?? null }])
+    }
+  }
+  if (session !== current) throw new Error('会话已切换，请重试')
+  const theme = active.error ? undefined : {
+    current: active.name, custom: active.args[0] === '--theme-json' ? [JSON.parse(active.args[1])] : [],
+  }
+  const resume = { shown, nextId: current.nextId, items, ...(theme ? { theme } : {}) }
+  // 重载完成前，旧模块仍可能收到新图，给它单独的编号范围。
+  const spare = current.reserve
+  current.nextId = spare
+  try {
+    await reserveIds($, current, { first: spare + numberRange, resume })
+  } catch (error) {
+    if (current.nextId === spare) current.nextId = resume.nextId
+    throw error
+  }
+  return async () => {
+    if (current !== session) return
+    if (current.nextId === spare) current.nextId = resume.nextId
+    await reserveIds($, current, { first: current.reserve })
+  }
 }
 
 // 兼容旧版允许的同名快照。只在下一次成功保存设置时写入新名称。
@@ -102,21 +154,52 @@ async function runRenderer($, args, source, needed) {
 }
 
 async function sourceCommand($, value) {
-  if (value && value !== 'on' && value !== 'off') throw new Error('用法 /pele source on|off')
+  const single = value?.match(/^(\d+)\s+(on|off)$/)
+  if (single) {
+    const entry = byId(session, single[1])
+    entry.choice = single[2] === 'on'
+    $.ui.invalidate('ui.render')
+    return `图 ${entry.id} 源码 · ${single[2]}，同一图号的所有位置一起切换`
+  }
+  if (value === 'auto') {
+    session.auto = true
+    $.ui.invalidate('ui.render')
+    return `本会话源码 · auto，超过 ${foldAfter} 行自动折叠`
+  }
+  if (value && value !== 'on' && value !== 'off') throw new Error('用法 /pele source on|off|auto 或 /pele source 图号 on|off')
   // 宿主可在 provider.plugin 或设置键中附加 @skills-dir、@marketplace 来源。
   const row = (await $.config.list())
     .find(item => item.provider.plugin.split('@')[0] === $.plugin.name && item.key.endsWith('.showSource'))
   if (!row) throw new Error('找不到 showSource 设置')
-  if (!value) return `源码显示 · ${row.value ? 'on' : 'off'}`
-  const { deny, value: saved } = await $.config.set({ key: row.key, value: value === 'on' })
-  if (deny) throw new Error(deny)
-  if (saved !== (value === 'on')) throw new Error('宿主未应用所选的源码显示设置')
+  const setting = row.value ? 'on' : 'off'
+  if (!value) return session.auto ? `源码显示 · auto（全局 ${setting}）` : `源码显示 · ${setting}`
+  const current = session
+  const shown = value === 'on'
+  const cancel = current.reserve && shown !== row.value ? await prepareReload($, current, shown) : null
+  try {
+    const { deny, value: saved } = await $.config.set({ key: row.key, value: shown })
+    if (deny) throw new Error(deny)
+    if (saved !== shown) throw new Error('宿主未应用所选的源码显示设置')
+  } catch (error) {
+    if (cancel) {
+      try {
+        await cancel()
+      } catch (restore) {
+        throw new Error(`${errorText(error)}，取消重载也失败 · ${errorText(restore)}`)
+      }
+    }
+    throw error
+  }
+  current.auto = false
+  current.shown = shown
+  $.ui.invalidate('ui.render')
   return `源码显示 · ${value}`
 }
 
 async function viewCommand($, mode) {
   if (mode === 'refresh') {
     if (active.error) throw new Error(active.error)
+    session.restored.clear()
     for (const [key, entry] of session.completed) {
       if (entry.theme.key === active.key) forget(key)
     }
@@ -149,10 +232,11 @@ async function themeCommand($, args) {
       `深色 · ${darkThemes.join('  ')}`,
       ...(custom.length ? [`自定义 · ${custom.map(item => item.name).join('  ')}`] : []),
       '/pele <名称> 切换  ·  /pele load <路径.json> 导入并使用  ·  /pele remove <名称> 移除',
-      '/pele source on|off 显示或隐藏图上方的 Mermaid 源码',
+      `/pele source on|off 全局开关 · /pele source auto 超过 ${foldAfter} 行折叠 · /pele source 图号 on|off 单图开关`,
       `/pele view readable|fit 纵向滚动或适应一屏（当前 ${session.view}） · /pele view refresh 刷新当前配色的图片`,
       '/pele history list 列出本会话的图 · /pele history find 关键词 搜索源码',
       '/pele save [图号] 路径 保存 .svg、.png 或 .mmd，不覆盖已有文件',
+      '/pele cache status 查看缓存 · /pele cache clean [时长] 预览清理范围',
     ].join('\n')
   }
 
@@ -207,6 +291,7 @@ function remember(key, entry) {
 function request($, theme, source, key) {
   const pending = session.pending
   // 按首次请求顺序预留编号，只有成功的结果可查找，淘汰和失败均不复用旧号。
+  if (session.nextId >= session.reserve) throw new Error('图号用尽，请重新加载插件')
   const job = { theme: theme.key, id: session.nextId++ }
   pending.set(key, job)
   const needed = () => session.pending === pending && pending.get(key) === job && active.key === theme.key
@@ -214,7 +299,13 @@ function request($, theme, source, key) {
     try {
       if (!needed()) return
       const diagram = await runRenderer($, theme.args, source, needed)
-      if (needed()) return remember(key, { theme, source, diagram, id: job.id })
+      if (!needed()) return
+      const digest = session.restored.size ? await fingerprint(key, diagram) : null
+      if (!needed()) return
+      const matched = session.restored.get(digest)
+      if (matched) session.restored.delete(digest)
+      const lines = source.split(/\r\n?|\n/).length - (/[\r\n]$/.test(source) ? 1 : 0)
+      return remember(key, { theme, source, diagram, lines, id: matched?.id ?? job.id, choice: matched?.choice })
     } catch (error) {
       if (!needed()) return
       if (!error.isDiagramError) throw error
@@ -266,29 +357,35 @@ async function saveCommand($, args) {
 function command($, args) {
   if (args === 'source') return sourceCommand($)
   const sub = args.match(/^(\S+)\s+(.+)$/)
+  const current = session
   switch (sub?.[1]) {
     case 'source': return sourceCommand($, sub[2])
     case 'view': return viewCommand($, sub[2])
     case 'history': return history(session, sub[2])
     case 'save': return saveCommand($, sub[2])
+    case 'cache': return cacheCommand(current, sub[2], (flags, input) =>
+      runRenderer($, ['--cache', ...flags], input, () => {
+        if (session !== current) throw new Error('会话已切换，请重试')
+        return true
+      }))
     default: return themeCommand($, args)
   }
 }
 
 export function register(on, options) {
-  const { showSource } = options
+  const { showSource = true } = options
 
   on('session.start', async ($, e, next) => {
     if (e.surface === 'terminal') {
       session = newSession()
       const current = session
-      current.ready = initialize($, current).catch(error => {
+      current.ready = initialize($, current, showSource).catch(error => {
         if (current === session) active = { error: errorText(error) }
       })
       await current.ready
       await $.command.register({
-        name: 'pele', description: '查找和保存 Mermaid 图，设置主题、源码和视图',
-        argumentHint: '[名称 | load | remove | source | view | history list|find | save [图号] 路径]',
+        name: 'pele', description: '查找和保存 Mermaid 图，设置主题、源码与视图，管理缓存',
+        argumentHint: '[名称 | load | remove | source | view | history list|find | save [图号] 路径 | cache status|clean]',
       })
     }
     return next(e)
@@ -298,8 +395,9 @@ export function register(on, options) {
     // /clear 和窗口内恢复其他会话不会再次触发 session.start。
     session = newSession()
     if (e.reason === 'clear' || e.reason === 'resume') {
+      const current = session
       await $.state.set(viewState, 'fit')
-      await $.state.set(numbersState, 1_000_001)
+      await reserveIds($, current, { first: 1 + numberRange })
     }
     return next(e)
   })
@@ -323,14 +421,19 @@ export function register(on, options) {
 
     const { Box, Image, Link, Text } = $.ui.resolve(e)
     try {
-      const { id, diagram } = await renderDiagram($, source)
+      const { id, diagram, lines, choice } = await renderDiagram($, source)
       const { png, width, height, type, url, pngUrl, warning } = diagram
       const size = imageSize(width, height, e.viewport, session.view)
+      const visible = choice ?? (session.auto ? lines <= foldAfter : session.shown ?? showSource)
+      const folded = !visible && (session.auto || choice === false)
       return Box({
         flexDirection: 'column',
         children: [
           // 源码由 Claude Code 原样绘制，终端选择复制时与普通代码块一致。
-          ...(showSource ? [await next(e)] : []),
+          ...(visible ? [await next(e)] : []),
+          ...(folded ? [Text({ dimColor: true, children: [
+            `源码已折叠 · 共 ${lines} 行 · /pele source ${id} on 展开`,
+          ] })] : []),
           ...(warning ? [Text({ color: 'yellow', children: [`Pele · ${plainText(warning)}`] })] : []),
           Image({
             source: { png },

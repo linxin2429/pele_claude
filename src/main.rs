@@ -224,6 +224,11 @@ fn run() -> Result<(), Failure> {
     {
         return export::save(path).map_err(Failure::other);
     }
+    if let [flag, rest @ ..] = args.as_slice()
+        && flag == "--cache"
+    {
+        return cache::manage(rest).map_err(Failure::other);
+    }
     let Some(theme) = theme::from_args(&args).map_err(Failure::other)? else {
         return Ok(());
     };

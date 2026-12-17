@@ -65,6 +65,7 @@ fn stage(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result
 }
 
 pub fn write_new(path: &Path, data: &[u8]) -> Result<()> {
+    cache::check_export(path)?;
     stage(path, |file| file.write_all(data))
 }
 

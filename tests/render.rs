@@ -96,6 +96,230 @@ fn save(dir: &Path, path: &str, request: &Value) -> Output {
     invoke_with(dir, &request.to_string(), Stdio::piped(), &["--save", path])
 }
 
+fn cache(dir: &Path, args: &[&str], batch: &Value) -> Value {
+    let mut options = vec!["--cache"];
+    options.extend_from_slice(args);
+    let input = if batch.is_null() {
+        String::new()
+    } else {
+        batch.to_string()
+    };
+    let output = invoke_with(dir, &input, Stdio::piped(), &options);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn set_age(path: &Path, seconds: u64) -> SystemTime {
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(seconds))
+        .unwrap();
+    file.metadata().unwrap().modified().unwrap()
+}
+
+#[test]
+fn cache_preview_is_read_only_and_confirmation_only_removes_the_original_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let pele = output_dir(root);
+    let status = || cache(root, &["status"], &Value::Null);
+    assert_eq!(status()["files"], 0);
+    assert!(!pele.exists());
+    let first = rendered(root, "graph LR\n A-->B");
+    let svg = file_path(&first["url"]);
+    let png = file_path(&first["pngUrl"]);
+    let bytes = svg.metadata().unwrap().len() + png.metadata().unwrap().len();
+    let original = fs::read(&svg).unwrap();
+    let exported = root.join(svg.file_name().unwrap());
+    assert!(
+        save(
+            root,
+            exported.to_str().unwrap(),
+            &image_request(&first, "svg")
+        )
+        .status
+        .success()
+    );
+    let other = pele.join("foreign.png");
+    fs::write(&other, fs::read(&png).unwrap()).unwrap();
+    set_age(&other, 7200);
+    let recent = status();
+    assert_eq!(recent["files"], 2);
+    assert_eq!(recent["bytes"], bytes);
+    assert_eq!(recent["eligible"], 0);
+    let old = set_age(&svg, 7200);
+    set_age(&png, 900);
+    let preview = cache(root, &["preview", "3600"], &Value::Null);
+    assert_eq!(preview["items"].as_array().unwrap().len(), 1, "{preview}");
+    assert_eq!(preview["plannedBytes"], original.len());
+    assert_eq!(svg.metadata().unwrap().modified().unwrap(), old);
+    assert_eq!(fs::read(&svg).unwrap(), original);
+    let confirm = |batch: &Value| cache(root, &["clean", "60"], batch);
+    let both = cache(root, &["preview", "60"], &Value::Null);
+    assert_eq!(both["eligible"], 2);
+    assert_eq!(both["plannedBytes"], bytes);
+    // 同名同内容同时间，但目录项已换成另一个对象。旧批次必须跳过。
+    fs::rename(&svg, root.join("moved.svg")).unwrap();
+    let new = rendered(root, "graph LR\n A-->B");
+    assert_eq!(new["url"], first["url"]);
+    File::options()
+        .write(true)
+        .open(&svg)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    // PNG 已被复用，另一个进程还生成了两张不在预览中的图。
+    let second = rendered(root, "graph TD\n X-->Y-->Z");
+    assert_ne!(second["pngUrl"], first["pngUrl"]);
+    set_age(&file_path(&second["url"]), 7200);
+    let skipped = confirm(&both["items"]);
+    assert_eq!(skipped["skipped"], 2);
+    assert_eq!(skipped["removed"], 0);
+    assert_eq!(status()["files"], 4);
+    assert_eq!(fs::read(&svg).unwrap(), original);
+    let batch = cache(root, &["preview", "3600"], &Value::Null);
+    assert_eq!(batch["eligible"], 2);
+    let result = cache(root, &["clean", "3600"], &batch["items"]);
+    assert_eq!(result["removed"], 2);
+    assert_eq!(result["bytes"], batch["plannedBytes"]);
+    assert_eq!(result["failures"]["count"], 0);
+    assert_eq!(status()["files"], 2);
+    assert!(png.is_file() && other.is_file() && !svg.exists());
+    assert_eq!(confirm(&batch["items"])["removed"], 0);
+    assert_eq!(fs::read(&exported).unwrap(), original);
+}
+
+#[test]
+fn cache_clean_rejects_untrusted_paths_protects_busy_and_modified_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let data = rendered(root, "graph TD\n A-->B");
+    let svg = file_path(&data["url"]);
+    let png = file_path(&data["pngUrl"]);
+    let old = set_age(&svg, 3600);
+    set_age(&png, 3600);
+    let preview = || cache(root, &["preview", "60"], &Value::Null);
+    let items = preview()["items"].clone();
+    assert_eq!(items.as_array().unwrap().len(), 2);
+    let mut invalid = items.clone();
+    invalid[1]["file"] = format!("../{}", svg.file_name().unwrap().to_str().unwrap()).into();
+    for (age, input) in [("59", &items), ("60", &invalid)] {
+        let result = invoke_with(
+            root,
+            &input.to_string(),
+            Stdio::piped(),
+            &["--cache", "clean", age],
+        );
+        assert_eq!(result.status.code(), Some(1));
+        assert!(svg.is_file() && png.is_file());
+    }
+    let busy = File::open(&png).unwrap();
+    busy.lock_shared().unwrap();
+    assert_eq!(preview()["eligible"], 1);
+    let mut changed = fs::read(&svg).unwrap();
+    changed[40] ^= 1;
+    fs::write(&svg, &changed).unwrap();
+    File::options()
+        .write(true)
+        .open(&svg)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let result = cache(root, &["clean", "60"], &items);
+    assert_eq!(result["skipped"], 2);
+    assert_eq!(result["removed"], 0);
+    assert_eq!(result["bytes"], 0);
+    assert_eq!(fs::read(&svg).unwrap(), changed);
+    drop(busy);
+    assert_eq!(cache(root, &["clean", "60"], &items)["removed"], 1);
+    assert!(svg.is_file() && !png.exists());
+}
+
+#[test]
+fn cache_clean_reports_partial_failure_and_a_fresh_preview_can_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let data = rendered(root, "graph TD\n A[中文]-->B");
+    let svg = file_path(&data["url"]);
+    let png = file_path(&data["pngUrl"]);
+    let svg_size = svg.metadata().unwrap().len();
+    let png_size = png.metadata().unwrap().len();
+    set_age(&svg, 600);
+    set_age(&png, 600);
+    let preview = || cache(root, &["preview", "60"], &Value::Null);
+    let batch = preview();
+    assert_eq!(batch["eligible"], 2, "{batch}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&png, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    let denied = {
+        use std::os::windows::fs::OpenOptionsExt;
+        File::options().read(true).share_mode(0).open(&png).unwrap()
+    };
+    let result = cache(root, &["clean", "60"], &batch["items"]);
+    assert_eq!(result["removed"], 1);
+    assert_eq!(result["bytes"], svg_size);
+    assert_eq!(result["failures"]["count"], 1);
+    assert!(
+        result["failures"]["examples"][0]
+            .as_str()
+            .unwrap()
+            .contains(".png")
+    );
+    assert!(!svg.exists() && png.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&png, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    drop(denied);
+    let retried = cache(root, &["clean", "60"], &preview()["items"]);
+    assert_eq!(retried["removed"], 1);
+    assert_eq!(retried["bytes"], png_size);
+    assert_eq!(retried["failures"]["count"], 0);
+    assert_eq!(output_dir(root).read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn cache_previews_and_cleans_at_most_one_batch_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let data = rendered(root, "graph TD\n A-->B");
+    let pele = output_dir(root);
+    let protected = pele.join("0123456789abcdef0123456789abcdef.svg");
+    let rejected = save(
+        root,
+        protected.to_str().unwrap(),
+        &image_request(&data, "svg"),
+    );
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(!protected.exists());
+    for i in 0..260 {
+        let bytes = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart"><text>{i}</text></svg>"#
+        );
+        let path = pele.join(cache_name(bytes.as_bytes(), "svg"));
+        let mut file = tempfile::NamedTempFile::new_in(&pele).unwrap();
+        file.write_all(bytes.as_bytes()).unwrap();
+        file.persist(&path).unwrap();
+        set_age(&path, 600);
+    }
+    let preview = cache(root, &["preview", "60"], &Value::Null);
+    assert_eq!(preview["eligible"], 260);
+    assert_eq!(preview["items"].as_array().unwrap().len(), 256);
+    let report = cache(root, &["clean", "60"], &preview["items"]);
+    assert_eq!(report["removed"], 256);
+    assert_eq!(report["bytes"], preview["plannedBytes"]);
+    assert_eq!(cache(root, &["status"], &Value::Null)["eligible"], 4);
+}
+
 fn draw(source: &str) -> (Value, String) {
     draw_with(source, &[])
 }
