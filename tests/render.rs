@@ -1000,6 +1000,11 @@ fn same_diagram_reuses_files_and_old_files_are_pruned() {
     for path in &paths[..5] {
         assert!(path.exists());
     }
+    // 同一时间戳的文件按名称打破平局，各进程即使遍历顺序不同也保留同一批文件。
+    paths[5..].sort();
+    for (i, path) in paths[5..].iter().enumerate() {
+        assert_eq!(path.exists(), i >= 14, "{}", path.display());
+    }
     for name in [
         "old.svg",
         "00000000000000000000000000000000.png",

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -282,38 +283,82 @@ fn remove_if_unchanged(path: &Path, expected: &Stamp) -> Result<bool> {
     remove_checked(path, expected, file)
 }
 
-fn prune(dir: &Path) -> Result<()> {
-    let mut files = Vec::new();
+fn old_enough(now: SystemTime, modified: SystemTime, age: Duration) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|elapsed| elapsed >= age)
+}
+
+fn needs_pruning(dir: &Path, now: SystemTime) -> Result<bool> {
+    // 常见情况只看目录项，文件数量未超限或都在保护期内时不用读取图片。
+    let mut count = 0;
+    let mut expired = false;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if extension(&entry.path()).is_some() && entry.file_type()?.is_file() {
-            files.push((entry.metadata()?.modified()?, entry.path()));
+            count += 1;
+            if !expired {
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                expired = old_enough(now, meta.modified()?, MIN_AGE);
+            }
+            if count > KEEP_FILES && expired {
+                return Ok(true);
+            }
         }
     }
+    Ok(false)
+}
+
+fn prune(dir: &Path) -> Result<()> {
     let now = SystemTime::now();
-    let old = |modified| now.duration_since(modified).is_ok_and(|age| age >= MIN_AGE);
-    if files.len() <= KEEP_FILES || !files.iter().any(|(time, _)| old(*time)) {
+    if !needs_pruning(dir, now)? {
         return Ok(());
     }
-    files.sort_unstable_by_key(|(time, _)| std::cmp::Reverse(*time));
-    let mut kept = 0;
-    for (modified, path) in files {
+    // 只保存最新的 128 个有效文件。修改时间相同时按路径排序，避免并发清理选择不同的保留集。
+    let old = |modified| old_enough(now, modified, MIN_AGE);
+    let mut kept: BTreeMap<(SystemTime, PathBuf), Stamp> = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if extension(&path).is_none() || !entry.file_type()?.is_file() {
+            continue;
+        }
         let Ok(file) = open_regular(&path, false) else {
             continue;
         };
         let Ok(info) = stamp(&file) else { continue };
-        if info.modified != modified || info.size > MAX_BYTES {
+        if info.size > MAX_BYTES {
             continue;
         }
-        if kept < KEEP_FILES {
-            if matches_contents(&path, &file)? {
-                kept += 1;
+        let key = (info.modified, path);
+        if kept.len() == KEEP_FILES {
+            let (oldest, _) = kept.first_key_value().unwrap();
+            if !old(oldest.0) && !old(info.modified) {
+                continue;
             }
-        } else if old(modified) {
-            // Windows 在最后一个句柄关闭后才真正移除文件。
-            drop(file);
+            if key < *oldest {
+                // 删除前由 remove_if_unchanged 持独占锁核对内容。
+                drop(file);
+                remove_if_unchanged(&key.1, &info)?;
+                continue;
+            }
+        }
+        match file.try_lock_shared() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => continue,
+            Err(err) => return Err(err.into()),
+        }
+        if !matches_contents(&key.1, &file)? {
+            continue;
+        }
+        if kept.len() == KEEP_FILES {
+            let ((_, path), info) = kept.pop_first().unwrap();
             remove_if_unchanged(&path, &info)?;
         }
+        kept.insert(key, info);
     }
     Ok(())
 }
@@ -373,6 +418,28 @@ mod tests {
     use super::*;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+
+    #[test]
+    fn pruning_keeps_all_recent_files_and_protects_a_slow_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let slow = publish(dir.path(), PNG, "png").unwrap();
+        slow.file.set_modified(old).unwrap();
+        let stale = publish(dir.path(), &[PNG, b"other"].concat(), "png").unwrap();
+        stale.file.set_modified(old).unwrap();
+        drop(stale.file);
+        for i in 0..KEEP_FILES + 8 {
+            publish(dir.path(), &[PNG, &i.to_le_bytes()].concat(), "png").unwrap();
+        }
+        prune(dir.path()).unwrap();
+        assert!(!stale.path.exists());
+        assert_eq!(fs::read(&slow.path).unwrap(), PNG);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), KEEP_FILES + 9);
+        drop(slow.file);
+        prune(dir.path()).unwrap();
+        assert!(!slow.path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), KEEP_FILES + 8);
+    }
 
     #[test]
     fn cleanup_rechecks_the_object_moved_after_validation() {

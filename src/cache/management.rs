@@ -7,8 +7,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    MAX_BYTES, MIN_AGE, Stamp, digest, extension, matches_contents, open_regular, output_dir,
-    remove_checked, stamp,
+    MAX_BYTES, MIN_AGE, Stamp, digest, extension, matches_contents, old_enough, open_regular,
+    output_dir, remove_checked, stamp,
 };
 
 // 只在命令进程和会话内存之间交接一批预览，不在临时目录写清单。
@@ -68,11 +68,6 @@ fn fingerprint(file: &File, info: &Stamp) -> Result<String> {
     #[cfg(windows)]
     let changed = file.metadata()?.created()?;
     Ok(digest(&serde_json::to_vec(&(info, changed))?))
-}
-
-fn old_enough(now: SystemTime, modified: SystemTime, age: Duration) -> bool {
-    now.duration_since(modified)
-        .is_ok_and(|elapsed| elapsed >= age)
 }
 
 impl Preview {
