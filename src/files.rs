@@ -51,9 +51,14 @@ fn regular(options: &OpenOptions, path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(unix)]
+pub type FileId = (u64, u64);
+#[cfg(windows)]
+pub type FileId = [u8; 16];
+
 /// 核对已打开的对象。硬链接可能位于缓存之外，不能更新其时间或删除。
 #[cfg(unix)]
-pub fn private_id(file: &File) -> io::Result<(u64, u64)> {
+pub fn private_id(file: &File) -> io::Result<FileId> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata()?;
     // SAFETY: geteuid 没有前置条件。
@@ -64,11 +69,11 @@ pub fn private_id(file: &File) -> io::Result<(u64, u64)> {
 }
 
 #[cfg(windows)]
-pub fn private_id(file: &File) -> io::Result<(u64, u64)> {
-    use std::os::windows::fs::MetadataExt;
+pub fn private_id(file: &File) -> io::Result<FileId> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
     };
     let mut meta = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: 文件在调用期间保持打开，输出结构可写。
@@ -78,11 +83,22 @@ pub fn private_id(file: &File) -> io::Result<(u64, u64)> {
     if meta.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.nNumberOfLinks != 1 {
         return Err(io::Error::other("不是独立的缓存文件"));
     }
-    // 所有移动都在同一目录所在的卷内，文件索引和创建时间一起比对。
-    Ok((
-        file.metadata()?.creation_time(),
-        u64::from(meta.nFileIndexHigh) << 32 | u64::from(meta.nFileIndexLow),
-    ))
+    // 所有比较和改名都在同一缓存目录所在的卷内。NTFS 复用刚删除的名称时可能
+    // 继承旧创建时间，所以按卷内文件标识核对对象。清理预览另外校验创建时间。
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: id 是 FileIdInfo 对应的输出结构，在整个调用期间有效。
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(id.FileId.Identifier)
 }
 
 #[cfg(unix)]

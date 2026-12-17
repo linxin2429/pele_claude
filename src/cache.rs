@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::files::{open_regular, private_id, rename_exclusive};
+use crate::files::{FileId, open_regular, private_id, rename_exclusive};
 
 mod management;
 pub use management::manage;
@@ -77,7 +77,7 @@ fn name(hash: &str, ext: &str) -> String {
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 struct Stamp {
-    id: (u64, u64),
+    id: FileId,
     modified: SystemTime,
     size: u64,
 }
@@ -418,6 +418,31 @@ mod tests {
     use super::*;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+
+    #[test]
+    fn rollback_recognizes_a_new_file_published_under_a_recently_deleted_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = publish(dir.path(), PNG, "png").unwrap();
+        drop(old.file);
+        fs::remove_file(&old.path).unwrap();
+        let fresh = publish(dir.path(), PNG, "png").unwrap();
+        // NTFS 的文件名隧道缓存可能让新对象继承刚删除的同名文件的创建时间。
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTimesExt;
+            let previous = SystemTime::now() - Duration::from_secs(3600);
+            fresh
+                .file
+                .set_times(fs::FileTimes::new().set_created(previous))
+                .unwrap();
+        }
+        assert_eq!(
+            stamp(&fresh.file).unwrap(),
+            *fresh.created.as_ref().unwrap()
+        );
+        fresh.rollback().unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn pruning_keeps_all_recent_files_and_protects_a_slow_delivery() {

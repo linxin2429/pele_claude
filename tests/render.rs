@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
@@ -14,15 +14,21 @@ fn invoke(dir: &Path, source: &str, output: Stdio) -> Output {
     invoke_with(dir, source, output, &[])
 }
 
-fn invoke_with(dir: &Path, source: &str, output: Stdio, args: &[&str]) -> Output {
+fn renderer(dir: &Path) -> Command {
     // Unix 用 TMPDIR，Windows 用 TMP 和 TEMP 决定临时目录。
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pele-render"))
-        .args(args)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pele-render"));
+    command
         .current_dir(dir)
         .env("TMPDIR", dir)
         .env("TMP", dir)
         .env("TEMP", dir)
-        .env("PATH", "")
+        .env("PATH", "");
+    command
+}
+
+fn invoke_with(dir: &Path, source: &str, output: Stdio, args: &[&str]) -> Output {
+    let mut child = renderer(dir)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(output)
         .stderr(Stdio::piped())
@@ -206,14 +212,21 @@ fn cache_clean_rejects_untrusted_paths_protects_busy_and_modified_files() {
     assert_eq!(items.as_array().unwrap().len(), 2);
     let mut invalid = items.clone();
     invalid[1]["file"] = format!("../{}", svg.file_name().unwrap().to_str().unwrap()).into();
-    for (age, input) in [("59", &items), ("60", &invalid)] {
-        let result = invoke_with(
-            root,
-            &input.to_string(),
-            Stdio::piped(),
-            &["--cache", "clean", age],
-        );
+    for (age, input, reason) in [
+        ("59", &items, "至少保留最近 60 秒"),
+        ("60", &invalid, "无效的清理清单"),
+    ] {
+        // 无效时长在读取标准输入前就会被拒绝，提前备好清单，避免父进程写入已关闭的管道。
+        let mut batch = tempfile::tempfile_in(root).unwrap();
+        serde_json::to_writer(&mut batch, input).unwrap();
+        batch.rewind().unwrap();
+        let result = renderer(root)
+            .args(["--cache", "clean", age])
+            .stdin(batch)
+            .output()
+            .unwrap();
         assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
         assert!(svg.is_file() && png.is_file());
     }
     let busy = File::open(&png).unwrap();
