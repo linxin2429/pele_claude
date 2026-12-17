@@ -50,9 +50,17 @@ async function limited(task) {
   }
 }
 
+// Windows 不能执行 bin/pele-render 这个 sh 脚本，直接运行对应的 exe。
+async function rendererPath($) {
+  const { platform } = await $.session.info()
+  return platform === 'windows'
+    ? `${$.plugin.root}/bin/pele-render-Windows-x86_64.exe`
+    : `${$.plugin.root}/bin/pele-render`
+}
+
 async function runRenderer($, args, source) {
   const result = await $.process.run(
-    [`${$.plugin.root}/bin/pele-render`, ...args],
+    [await rendererPath($), ...args],
     { stdin: source, timeoutMs: 10000 },
   )
   if (result.exitCode !== 0) {

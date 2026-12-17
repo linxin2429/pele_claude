@@ -1,4 +1,17 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, test as base } from 'claude-code/testing'
+
+type Body = Parameters<typeof base>[1]
+type Options = { options: Record<string, boolean> }
+
+// 默认在 Linux 会话中运行，渲染器路径取决于 $.session.info().platform。
+function test(name: string, ...rest: [Body] | [Options, Body]) {
+  const body = rest.pop() as Body
+  const withPlatform: Body = ($, on) => {
+    on('session.info', () => ({ value: { platform: 'linux' } }))
+    return body($, on)
+  }
+  return rest.length ? base(name, rest[0] as Options, withPlatform) : base(name, withPlatform)
+}
 
 const block = {
   plugin: 'pele-mermaid',
@@ -361,4 +374,18 @@ test('/pele source 查看和修改 showSource 设置', async ($, on) => {
     ['pele-mermaid@skills-dir.showSource', false], ['pele-mermaid@skills-dir.showSource', true],
   ])
   expect((await run('')).text).toMatch(/source on\|off/)
+})
+
+base('Windows 会话直接运行 exe 渲染器', async ($, on) => {
+  const programs: string[] = []
+  on('session.info', () => ({ value: { platform: 'windows' } }))
+  on('process.run', (_, e) => {
+    programs.push(e.argv[0])
+    return diagram('windows')
+  })
+  const ui = await $.ui.mount(block)
+  expect((await ui.find({ type: 'Link' }))?.props.href).toBe('file:///tmp/windows/diagram.svg')
+  await ui.unmount()
+  expect(programs).toHaveLength(1)
+  expect(programs[0]).toMatch(/\/bin\/pele-render-Windows-x86_64\.exe$/)
 })

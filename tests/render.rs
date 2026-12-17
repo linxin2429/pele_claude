@@ -1,6 +1,5 @@
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
@@ -15,10 +14,13 @@ fn invoke(dir: &Path, source: &str, output: Stdio) -> Output {
 }
 
 fn invoke_with(dir: &Path, source: &str, output: Stdio, args: &[&str]) -> Output {
+    // Unix 用 TMPDIR，Windows 用 TMP 和 TEMP 决定临时目录。
     let mut child = Command::new(env!("CARGO_BIN_EXE_pele-render"))
         .args(args)
         .current_dir(dir)
         .env("TMPDIR", dir)
+        .env("TMP", dir)
+        .env("TEMP", dir)
         .env("PATH", "")
         .stdin(Stdio::piped())
         .stdout(output)
@@ -34,9 +36,26 @@ fn invoke_with(dir: &Path, source: &str, output: Stdio, args: &[&str]) -> Output
     child.wait_with_output().unwrap()
 }
 
+#[cfg(unix)]
 fn output_dir(tmp: &Path) -> PathBuf {
     // SAFETY: geteuid 没有前置条件。
     tmp.join(format!("pele-{}", unsafe { libc::geteuid() }))
+}
+
+#[cfg(windows)]
+fn output_dir(tmp: &Path) -> PathBuf {
+    tmp.join("pele")
+}
+
+/// Unix 上只有所有者可访问。Windows 依赖用户目录的 ACL，只检查存在。
+fn assert_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+    #[cfg(windows)]
+    assert!(path.exists());
 }
 
 fn file_path(url: &Value) -> PathBuf {
@@ -67,9 +86,8 @@ fn draw_with(source: &str, args: &[&str]) -> (Value, String) {
     let parent = path.parent().unwrap();
     assert_eq!(parent, output_dir(dir.path()));
     assert_eq!(png.parent(), Some(parent));
-    assert_eq!(path.file_stem(), png.file_stem());
     for entry in [&path as &Path, &png, parent] {
-        assert_eq!(entry.metadata().unwrap().permissions().mode() & 0o077, 0);
+        assert_private(entry);
     }
     assert_eq!(
         fs::read(png).unwrap(),
@@ -288,13 +306,24 @@ fn rejects_invalid_and_oversized_diagrams_without_files() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn failed_delivery_removes_written_files() {
+fn failed_delivery_removes_only_new_files() {
     let dir = tempfile::tempdir().unwrap();
-    let full = File::create("/dev/full").unwrap();
-    let out = invoke(dir.path(), "graph LR\n A-->B", full.into());
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("os error 28"));
+    let fail = || {
+        let full = File::create("/dev/full").unwrap();
+        let out = invoke(dir.path(), "graph LR\n A-->B", full.into());
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("os error 28"));
+    };
+    fail();
     assert_eq!(output_dir(dir.path()).read_dir().unwrap().count(), 0);
+    // 之前已交付的同一张图不受本次失败影响。
+    assert!(
+        invoke(dir.path(), "graph LR\n A-->B", Stdio::piped())
+            .status
+            .success()
+    );
+    fail();
+    assert_eq!(output_dir(dir.path()).read_dir().unwrap().count(), 2);
 }
 
 #[test]
@@ -302,7 +331,11 @@ fn same_diagram_reuses_files_and_old_files_are_pruned() {
     let dir = tempfile::tempdir().unwrap();
     let pele = output_dir(dir.path());
     fs::create_dir(&pele).unwrap();
-    fs::set_permissions(&pele, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pele, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let old = SystemTime::now() - Duration::from_secs(3600);
     let recent = SystemTime::now() - Duration::from_secs(5);
     for i in 0..140 {
@@ -326,7 +359,9 @@ fn same_diagram_reuses_files_and_old_files_are_pruned() {
 }
 
 #[test]
+#[cfg(unix)]
 fn refuses_shared_output_directory() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let pele = output_dir(dir.path());
     fs::create_dir(&pele).unwrap();

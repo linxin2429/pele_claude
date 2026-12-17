@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -205,16 +204,13 @@ fn draw(source: &str, theme: &theme::Theme) -> Result<Drawn> {
 }
 
 /// 返回本用户专用的输出目录。系统临时目录可能被其他用户共享，须确认归属和权限。
+#[cfg(unix)]
 fn output_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     // SAFETY: geteuid 没有前置条件，也不会失败。
     let uid = unsafe { libc::geteuid() };
     let dir = std::env::temp_dir().join(format!("pele-{uid}"));
-    match DirBuilder::new().mode(0o700).create(&dir) {
-        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
-            return Err(err).with_context(|| format!("无法创建 {}", dir.display()));
-        }
-        _ => {}
-    }
+    create_dir(DirBuilder::new().mode(0o700), &dir)?;
     let meta = fs::symlink_metadata(&dir)?;
     ensure!(
         meta.file_type().is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0,
@@ -224,13 +220,54 @@ fn output_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// 先写临时文件再改名，同名文件始终完整。
-fn publish(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf> {
+/// Windows 的临时目录位于用户目录下，由系统 ACL 限定为当前用户可访问。
+#[cfg(windows)]
+fn output_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join("pele");
+    create_dir(&DirBuilder::new(), &dir)?;
+    let meta = fs::symlink_metadata(&dir)?;
+    ensure!(meta.file_type().is_dir(), "{} 不是普通目录", dir.display());
+    Ok(dir)
+}
+
+fn create_dir(builder: &DirBuilder, dir: &Path) -> Result<()> {
+    match builder.create(dir) {
+        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
+            Err(err).with_context(|| format!("无法创建 {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 按内容哈希命名文件。已有同名文件时内容必然相同，只刷新修改时间供清理排序，
+/// 不覆盖可能正被其他程序打开的文件。返回路径和是否由本次新建。
+fn publish(dir: &Path, data: &[u8], ext: &str) -> Result<(PathBuf, bool)> {
+    let path = dir.join(format!("{}.{ext}", hex(&Sha256::digest(data)[..16])));
+    if let Ok(file) = fs::File::options().append(true).open(&path) {
+        let _ = file.set_modified(SystemTime::now());
+        return Ok((path, false));
+    }
+    // 先写临时文件再改名，其他进程不会读到写了一半的文件。
     let mut file = tempfile::Builder::new().prefix(".tmp-").tempfile_in(dir)?;
     file.write_all(data)?;
-    let path = dir.join(name);
-    file.persist(&path)?;
-    Ok(path)
+    match file.persist_noclobber(&path) {
+        Ok(_) => Ok((path, true)),
+        // 另一个进程刚写入了同一内容。
+        Err(err) if path.is_file() => {
+            drop(err);
+            Ok((path, false))
+        }
+        Err(err) => Err(err.error.into()),
+    }
+}
+
+/// 删除本次新建的文件，保留其他进程已在使用的同名文件。
+fn discard(files: &[(PathBuf, bool)]) {
+    for (path, created) in files {
+        if *created {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// 按修改时间保留最新的输出文件。清理失败不影响本次结果。
@@ -266,30 +303,29 @@ fn file_url(path: &Path) -> Result<Url> {
 
 fn deliver(drawn: Drawn) -> Result<()> {
     let dir = output_dir()?;
-    let hash = hex(&Sha256::digest(drawn.svg.as_bytes())[..16]);
-    let svg = publish(&dir, &format!("{hash}.svg"), drawn.svg.as_bytes())?;
-    let png = match publish(&dir, &format!("{hash}.png"), &drawn.png) {
+    let svg = publish(&dir, drawn.svg.as_bytes(), "svg")?;
+    let png = match publish(&dir, &drawn.png, "png") {
         Ok(png) => png,
         Err(err) => {
-            let _ = fs::remove_file(&svg);
+            discard(&[svg]);
             return Err(err);
         }
     };
-    let response = json!({
-        "type": drawn.kind, "width": drawn.width, "height": drawn.height,
-        "png": STANDARD.encode(&drawn.png), "url": file_url(&svg)?.as_str(),
-        "pngUrl": file_url(&png)?.as_str(), "warning": drawn.warning,
-    });
-    let sent = (|| {
+    let sent = (|| -> Result<()> {
+        let response = json!({
+            "type": drawn.kind, "width": drawn.width, "height": drawn.height,
+            "png": STANDARD.encode(&drawn.png), "url": file_url(&svg.0)?.as_str(),
+            "pngUrl": file_url(&png.0)?.as_str(), "warning": drawn.warning,
+        });
         let mut out = io::stdout().lock();
         serde_json::to_writer(&mut out, &response)?;
-        out.flush()
+        out.flush()?;
+        Ok(())
     })();
-    // 只有接收方成功拿到结果后才保留文件。
+    // 只有接收方成功拿到结果后才保留本次新建的文件。
     if let Err(err) = sent {
-        let _ = fs::remove_file(&svg);
-        let _ = fs::remove_file(&png);
-        return Err(err.into());
+        discard(&[svg, png]);
+        return Err(err);
     }
     prune(&dir);
     Ok(())

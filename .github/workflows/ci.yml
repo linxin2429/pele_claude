@@ -3,24 +3,35 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # 标签发布时还要求标签与版本一致。
+      - run: sh scripts/check-version.sh ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+
   renderer:
     name: renderer (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-24.04, platform: Linux-x86_64 }
-          - { runner: ubuntu-24.04-arm, platform: Linux-aarch64 }
-          - { runner: macos-15, platform: Darwin-arm64 }
-          - { runner: macos-15-intel, platform: Darwin-x86_64 }
+          - { runner: ubuntu-24.04, platform: Linux-x86_64, exe: '' }
+          - { runner: ubuntu-24.04-arm, platform: Linux-aarch64, exe: '' }
+          - { runner: macos-15, platform: Darwin-arm64, exe: '' }
+          - { runner: macos-15-intel, platform: Darwin-x86_64, exe: '' }
+          - { runner: windows-2025, platform: Windows-x86_64, exe: .exe }
     runs-on: ${{ matrix.runner }}
     steps:
+      # Windows 默认把换行转为 CRLF，会改变嵌入二进制的脚本和测试比对的文件。
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       # 中文渲染和缺字检测的测试依赖系统中文字体。
       - if: runner.os == 'Linux'
@@ -32,11 +43,12 @@ jobs:
       - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: cargo test --release --locked
       - name: 核对平台名称与 bin/pele-render 的选择规则一致
+        if: runner.os != 'Windows'
         run: test "$(uname -s)-$(uname -m)" = "${{ matrix.platform }}"
       - uses: actions/upload-artifact@v4
         with:
           name: pele-render-${{ matrix.platform }}
-          path: target/release/pele-render
+          path: target/release/pele-render${{ matrix.exe }}
           if-no-files-found: error
 
   plugin:
@@ -50,16 +62,32 @@ jobs:
       - run: claude plugin test .
       - run: claude plugin validate --strict .
 
-  # main 通过检查后，把含全部平台渲染器的完整插件强推到孤立的 dist 分支。
+  # 只有版本标签发布 dist。Claude Code 按版本号缓存插件，同一版本的内容不能再变。
   dist:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [renderer, plugin]
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, renderer, plugin]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     concurrency: dist
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - id: version
+        run: echo "version=$(sh scripts/check-version.sh '${{ github.ref_name }}')" >> "$GITHUB_OUTPUT"
+      - name: 拒绝发布不高于已发布版本的内容
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if git fetch --depth 1 origin dist 2>/dev/null; then
+            published=$(git show FETCH_HEAD:.claude-plugin/plugin.json | jq -r .version)
+            newest=$(printf '%s\n%s\n' "$published" "$VERSION" | sort -V | tail -n 1)
+            if [ "$published" = "$VERSION" ] || [ "$newest" != "$VERSION" ]; then
+              echo "dist 已发布 $published，不能发布 $VERSION" >&2
+              exit 1
+            fi
+          fi
       - uses: actions/download-artifact@v4
         with:
           pattern: pele-render-*
@@ -68,18 +96,43 @@ jobs:
         run: |
           mkdir -p bin
           for dir in artifacts/pele-render-*; do
-            install -m755 "$dir/pele-render" "bin/$(basename "$dir")"
+            platform=$(basename "$dir")
+            case "$platform" in
+              *Windows*) install -m755 "$dir/pele-render.exe" "bin/$platform.exe" ;;
+              *) install -m755 "$dir/pele-render" "bin/$platform" ;;
+            esac
           done
-          test "$(ls bin | wc -l)" -eq 4
+          test "$(ls bin | wc -l)" -eq 5
       - run: sh scripts/stage.sh dist
       - name: 推送 dist 分支
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
         working-directory: dist
         run: |
           git init -q -b dist
           git add -A
           git -c user.name='github-actions[bot]' \
             -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -q -m "dist: ${GITHUB_SHA}"
+            commit -q -m "dist: v${VERSION} (${GITHUB_SHA})"
           git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dist
+
+  # 发布后在每个平台按用户的方式从 marketplace 安装，核对版本并实际渲染。
+  verify:
+    needs: dist
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g @anthropic-ai/claude-code@2.1.351
+      - shell: bash
+        env:
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/claude-config
+        run: sh scripts/verify-install.sh '${{ needs.dist.outputs.version }}' '${{ github.repository }}'

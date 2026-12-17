@@ -20,5 +20,12 @@ VERIFY: make test；挂载测试覆盖失败缓存、同源去重、并发上限
 - make test 通过：14 项 Rust 测试（含 2 项单元测试）、14 项挂载测试、格式、Clippy 和严格校验。新增挂载测试在 0.4.0 钩子上均失败。干净的 HOME 下无需登录即可运行插件测试和校验。
 - 用户级插件已升级到 0.5.0，与 stage.sh 输出逐文件一致，Claude Code 列为已加载。安装副本经平台脚本渲染成功，输出位于 `/tmp/pele-<uid>/`。0.4.0 移至 `~/.claude/backups/`。
 - 未在图形终端中查看新版显示，未实际执行 `/pele source` 触发的配置重载。
-- CI 未在本地运行，runner 标签（ubuntu-24.04-arm、macos-15-intel）和 marketplace 的 `ref` 字段需推送后确认。
-- 不同会话同时渲染同一张图时，其中一个交付失败会删除另一个的同名文件，只影响链接。
+- 0.5.0 的 CI 在四个平台通过并发布 dist（macos-14 已下线，改用 macos-15）。隔离配置目录中从 marketplace 安装得到 0.5.0，安装副本渲染成功。
+
+## Windows 与版本发布（0.6.0）
+
+- 渲染器用 `cfg(unix)` 隔开所有者和权限检查；Windows 输出到 `%TEMP%\pele\`，由用户目录 ACL 保护。主题文件的非阻塞打开仅用于 Unix。字体列表加入 Microsoft YaHei 和 Segoe UI。
+- SVG 和 PNG 各按自身内容哈希命名。已有同名文件时只刷新修改时间，不覆盖可能被其他程序打开的文件；交付失败只删除本次新建的文件。
+- 钩子按 `$.session.info().platform` 选择渲染器，Windows 直接运行 exe。
+- 只有 `v<版本号>` 标签发布 dist。CI 核对标签、plugin.json、Cargo.toml、Cargo.lock 一致，拒绝不高于已发布版本的发布；发布后在五个平台用独立配置目录从 marketplace 安装，核对版本并渲染。原因是 Claude Code 按版本号缓存插件，`plugins/cache/<marketplace>/<plugin>/<版本>`，同版本的新内容不会到达已安装的用户。
+- 本地用只生成空目标文件的替身编译器完成了 Windows 目标的 clippy（含测试），未在 Windows 上运行。

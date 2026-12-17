@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -38,11 +37,14 @@ fn read_theme(path: &str) -> Result<String> {
         "需要 .json 文件"
     );
     // 在同一文件描述符上检查和读取，避免路径替换和命名管道阻塞。
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .context("无法打开主题文件")?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).context("无法打开主题文件")?;
     ensure!(file.metadata()?.is_file(), "主题必须是普通文件");
     let mut data = String::new();
     file.take(MAX_BYTES as u64 + 1).read_to_string(&mut data)?;

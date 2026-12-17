@@ -8,6 +8,7 @@ build:
 	install -Dm755 scripts/pele-render.sh bin/pele-render
 
 test:
+	sh scripts/check-version.sh
 	cargo fmt --check
 	cargo clippy --release --locked --all-targets -- -D warnings
 	cargo test --release --locked

@@ -14,7 +14,14 @@
 /plugin install pele-mermaid --marketplace linxin2429/pele_claude
 ```
 
-安装的是 `dist` 分支上的预编译插件，包含 Linux x86_64、Linux aarch64、macOS arm64 和 macOS x86_64 的渲染器，由 CI 在 `main` 通过全部检查后生成。不支持 Windows。
+安装的是 `dist` 分支上的预编译插件，包含 Linux x86_64、Linux aarch64、macOS arm64、macOS x86_64 和 Windows x86_64 的渲染器。Windows 上的 Claude Code 终端多半不能直接显示图片，可打开图下方的 SVG 或 PNG 链接查看。
+
+更新已安装的插件时，在 `/plugin` 中更新 marketplace 或重新安装。Claude Code 按版本号缓存插件，每个版本的内容在发布后不再改变。
+
+### 发布新版本
+
+1. 同时修改 `.claude-plugin/plugin.json` 和 `Cargo.toml` 的版本号，运行 `make test`（会同步检查 `Cargo.lock`），提交并推送到 `main`。
+2. 打标签 `v<版本号>` 并推送。CI 核对标签与版本号一致、版本高于 `dist` 上已发布的版本，在五个平台测试并构建后更新 `dist`，再在每个平台按用户的方式从 marketplace 安装，核对版本并实际渲染一张图。
 
 ### 从源码安装
 
@@ -25,7 +32,7 @@ make test
 make install
 ```
 
-`make build` 把当前平台的渲染器放在 `bin/pele-render-<系统>-<架构>`，`bin/pele-render` 按 `uname -s` 和 `uname -m` 选择它。新开的 Claude Code 会话会自动加载用户目录下的 `pele-mermaid@skills-dir`。用 `claude plugin list` 查看状态。默认安装路径为 `~/.claude/skills/pele-mermaid`，设置了 `CLAUDE_CONFIG_DIR` 时使用该目录下的 `skills/pele-mermaid`。安装不会覆盖已有目录。升级或卸载时，将原插件目录移出 `skills/`，升级再执行 `make install`。只想试用时，在未安装的情况下运行 `make build` 和 `claude --plugin-dir "$PWD"`。
+`make build` 把当前平台的渲染器放在 `bin/pele-render-<系统>-<架构>`，`bin/pele-render` 按 `uname -s` 和 `uname -m` 选择它，Windows 会话直接运行 `bin/pele-render-Windows-x86_64.exe`。源码安装脚本只支持 Linux 和 macOS。新开的 Claude Code 会话会自动加载用户目录下的 `pele-mermaid@skills-dir`。用 `claude plugin list` 查看状态。默认安装路径为 `~/.claude/skills/pele-mermaid`，设置了 `CLAUDE_CONFIG_DIR` 时使用该目录下的 `skills/pele-mermaid`。安装不会覆盖已有目录。升级或卸载时，将原插件目录移出 `skills/`，升级再执行 `make install`。只想试用时，在未安装的情况下运行 `make build` 和 `claude --plugin-dir "$PWD"`。
 
 请 Claude 用顶层 `mermaid` 代码块回答，例如输入「请用 Mermaid 画一张从提交到发布的流程图，前后各写一句说明」。下面是可以触发渲染的回复格式。
 
@@ -121,6 +128,6 @@ Herdr 需要启用 `[experimental]` 下的 `kitty_graphics = true`，Claude Code
 
 每张未缓存的图通过标准输入交给独立的本机 Rust 进程，渲染后退出。最多 4 个进程并行，其余排队，单个进程的内存峰值约 57 MiB。同一张图同时出现多次时只渲染一次。每个会话缓存最近 8 张图的结果，包括由图本身导致的失败，供终端重排时复用。
 
-二进制内嵌 QuickJS 和 [Pele 1.13.0](https://www.npmjs.com/package/pele/v/1.13.0) 的原版 `dist/pele.global.js`，源码仓库中的发行文件和 MIT 许可位于 `vendor/pele/`。Pele 禁用图中链接和外部图片，生成 SVG 后由 resvg 转为 PNG。渲染无需网络。SVG 和 PNG 保存在系统临时目录下当前用户独占的 `pele-<uid>/` 中，按 SVG 内容的哈希命名，同一张图复用同一组文件。该目录最多保留最近 128 个文件，更早的在下次渲染时删除。文件包含图中文字，可随时删除。
+二进制内嵌 QuickJS 和 [Pele 1.13.0](https://www.npmjs.com/package/pele/v/1.13.0) 的原版 `dist/pele.global.js`，源码仓库中的发行文件和 MIT 许可位于 `vendor/pele/`。Pele 禁用图中链接和外部图片，生成 SVG 后由 resvg 转为 PNG。渲染无需网络。SVG 和 PNG 保存在系统临时目录下当前用户独占的 `pele-<uid>/`（Windows 为 `%TEMP%\pele\`）中，各自按文件内容的哈希命名，同一张图复用同一组文件，已有文件不会被覆盖。该目录最多保留最近 128 个文件，更早的在下次渲染时删除。文件包含图中文字，可随时删除。
 
-运行 `make test` 检查渲染器、插件挂载、清单和钩子。CI 在四个平台上运行 Rust 检查，并用 Claude Code 2.1.351 运行插件测试。手动验证时，用上面的示例查看图片和链接，再执行两次 `/copy`，分别选择完整回复和单个代码块，检查围栏、缩进及前后文字。
+运行 `make test` 检查渲染器、插件挂载、清单和钩子。CI 在五个平台上运行 Rust 检查，用 Claude Code 2.1.351 运行插件测试，并检查各处版本号一致。手动验证时，用上面的示例查看图片和链接，再执行两次 `/copy`，分别选择完整回复和单个代码块，检查围栏、缩进及前后文字。

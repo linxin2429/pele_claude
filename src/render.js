@@ -2,8 +2,8 @@
 function applyTheme(svg, { colors, transparent }) {
   // 优先使用覆盖中文的常规字重，避免逐字匹配到粗体或其他地区的字形。
   const fonts = /[\u3400-\u9fff]/.test(svg)
-    ? 'Noto Sans CJK SC, PingFang SC, sans-serif'
-    : 'Noto Sans, DejaVu Sans, sans-serif'
+    ? 'Noto Sans CJK SC, PingFang SC, Microsoft YaHei, sans-serif'
+    : 'Noto Sans, DejaVu Sans, Segoe UI, sans-serif'
   const root = svg.slice(0, svg.indexOf('>'))
   // 图中显式指定的系列颜色优先于主题。
   for (const [, key, value] of root.matchAll(/;(--pele-series-\d+):([^;"]+)/g)) {
