@@ -14,14 +14,14 @@
 /plugin install pele-mermaid --marketplace linxin2429/pele_claude
 ```
 
-安装的是 `dist` 分支上的预编译插件，包含 Linux x86_64、Linux aarch64、macOS arm64、macOS x86_64 和 Windows x86_64 的渲染器。Windows 上的 Claude Code 终端多半不能直接显示图片，可打开图下方的 SVG 或 PNG 链接查看。
+安装的是 `dist` 分支上的预编译插件，包含 Linux x86_64、Linux aarch64、macOS arm64（Apple 芯片）和 Windows x86_64 的渲染器，不支持 Intel 芯片的 Mac。Windows 上的 Claude Code 终端多半不能直接显示图片，可打开图下方的 SVG 或 PNG 链接查看。
 
 第三方 marketplace 默认不自动更新。在 `/plugin` 的 **Marketplaces** 标签中选择 `pele-mermaid` 并打开自动更新后，Claude Code 会在交互会话发出第一条消息后的十分钟内检查新版本并下载，运行 `/reload-plugins` 或下次启动时生效。也可以随时用 `claude plugin update pele-mermaid@pele-mermaid` 手动更新。Claude Code 按版本号判断是否有更新，每个版本的内容发布后不再改变。
 
 ### 发布新版本
 
 1. 同时修改 `.claude-plugin/plugin.json` 和 `Cargo.toml` 的版本号，运行 `make test`（会同步检查 `Cargo.lock`），提交并推送到 `main`。
-2. 打标签 `v<版本号>` 并推送。CI 核对标签与版本号一致、版本高于 `dist` 上已发布的版本，在五个平台测试并构建后更新 `dist`，再在每个平台按用户的方式从 marketplace 安装，核对版本并实际渲染一张图。全部通过后创建 GitHub Release。
+2. 打标签 `v<版本号>` 并推送。CI 核对标签与版本号一致、版本高于 `dist` 上已发布的版本，在四个平台测试并构建后更新 `dist`，再在每个平台按用户的方式从 marketplace 安装，核对版本并实际渲染一张图。全部通过后创建 GitHub Release。
 
 ### 从 GitHub Release 下载
 
@@ -139,4 +139,4 @@ Herdr 需要启用 `[experimental]` 下的 `kitty_graphics = true`，Claude Code
 
 二进制内嵌 QuickJS 和 [Pele 1.13.0](https://www.npmjs.com/package/pele/v/1.13.0) 的原版 `dist/pele.global.js`，源码仓库中的发行文件和 MIT 许可位于 `vendor/pele/`。Pele 禁用图中链接和外部图片，生成 SVG 后由 resvg 转为 PNG。渲染无需网络。SVG 和 PNG 保存在系统临时目录下当前用户独占的 `pele-<uid>/`（Windows 为 `%TEMP%\pele\`）中，各自按文件内容的哈希命名，同一张图复用同一组文件，已有文件不会被覆盖。该目录最多保留最近 128 个文件，更早的在下次渲染时删除。文件包含图中文字，可随时删除。
 
-运行 `make test` 检查渲染器、插件挂载、清单和钩子。CI 在五个平台上运行 Rust 检查，用 Claude Code 2.1.351 运行插件测试，并检查各处版本号一致。手动验证时，用上面的示例查看图片和链接，再执行两次 `/copy`，分别选择完整回复和单个代码块，检查围栏、缩进及前后文字。
+运行 `make test` 检查渲染器、插件挂载、清单和钩子。CI 在四个平台上运行 Rust 检查，用 Claude Code 2.1.351 运行插件测试，并检查各处版本号一致。手动验证时，用上面的示例查看图片和链接，再执行两次 `/copy`，分别选择完整回复和单个代码块，检查围栏、缩进及前后文字。

@@ -13,7 +13,7 @@ VERIFY: make test；挂载测试覆盖失败缓存、同源去重、并发上限
 - 输出文件放在 `$TMPDIR/pele-<uid>/`，按 SVG 内容的 SHA-256 命名 `<hash>.svg` 和 `<hash>.png`。目录须为本用户所有、权限 0700 且不是符号链接。每次渲染后保留最新 128 个文件，60 秒内的文件不删。交付失败时删除本次写入的两个文件。
 - `/pele source on|off` 调用 `$.config.set` 修改 `showSource`，与 `/config` 共用同一设置。
 - 缺字检测包装 usvg 的字体选择：没有任何字体或回退字体都找不到某字符时，在结果中返回 `warning`，钩子以黄色文字显示。
-- `bin/pele-render` 是按 `uname -s`、`uname -m` 选择 `pele-render-<系统>-<架构>` 的 sh 脚本。CI 在 Linux x86_64/aarch64 和 macOS arm64/x86_64 上测试并构建，main 推送后把完整插件强推到孤立的 dist 分支。marketplace 指向该分支。
+- `bin/pele-render` 是按 `uname -s`、`uname -m` 选择 `pele-render-<系统>-<架构>` 的 sh 脚本。CI 在 Linux x86_64/aarch64、macOS arm64 和 Windows x86_64 上测试并构建，把完整插件强推到孤立的 dist 分支。用户确认不支持 Intel 芯片的 Mac。marketplace 指向该分支。
 
 ## 进度和风险
 
@@ -27,6 +27,6 @@ VERIFY: make test；挂载测试覆盖失败缓存、同源去重、并发上限
 - 渲染器用 `cfg(unix)` 隔开所有者和权限检查；Windows 输出到 `%TEMP%\pele\`，由用户目录 ACL 保护。主题文件的非阻塞打开仅用于 Unix。字体列表加入 Microsoft YaHei 和 Segoe UI。
 - SVG 和 PNG 各按自身内容哈希命名。已有同名文件时只刷新修改时间，不覆盖可能被其他程序打开的文件；交付失败只删除本次新建的文件。
 - 钩子按 `$.session.info().platform` 选择渲染器，Windows 直接运行 exe。
-- 只有 `v<版本号>` 标签发布 dist。CI 核对标签、plugin.json、Cargo.toml、Cargo.lock 一致，拒绝不高于已发布版本的发布；发布后在五个平台用独立配置目录从 marketplace 安装，核对版本并渲染。原因是 Claude Code 按版本号缓存插件，`plugins/cache/<marketplace>/<plugin>/<版本>`，同版本的新内容不会到达已安装的用户。
+- 只有 `v<版本号>` 标签发布 dist。CI 核对标签、plugin.json、Cargo.toml、Cargo.lock 一致，拒绝不高于已发布版本的发布；发布后在四个平台用独立配置目录从 marketplace 安装，核对版本并渲染。原因是 Claude Code 按版本号缓存插件，`plugins/cache/<marketplace>/<plugin>/<版本>`，同版本的新内容不会到达已安装的用户。
 - 本地用只生成空目标文件的替身编译器完成了 Windows 目标的 clippy（含测试），未在 Windows 上运行。
-- release 任务在 dist 发布且五个平台的 marketplace 安装验证通过后运行，附五个平台渲染器、从 dist 分支打包的插件 zip 和 SHA256SUMS，说明由 GitHub 按提交自动生成。
+- release 任务在 dist 发布且四个平台的 marketplace 安装验证通过后运行，附四个平台渲染器、从 dist 分支打包的插件 zip 和 SHA256SUMS，说明由 GitHub 按提交自动生成。

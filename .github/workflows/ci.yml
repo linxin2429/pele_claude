@@ -26,7 +26,6 @@ jobs:
           - { runner: ubuntu-24.04, platform: Linux-x86_64, exe: '' }
           - { runner: ubuntu-24.04-arm, platform: Linux-aarch64, exe: '' }
           - { runner: macos-15, platform: Darwin-arm64, exe: '' }
-          - { runner: macos-15-intel, platform: Darwin-x86_64, exe: '' }
           - { runner: windows-2025, platform: Windows-x86_64, exe: .exe }
     runs-on: ${{ matrix.runner }}
     steps:
@@ -102,7 +101,7 @@ jobs:
               *) install -m755 "$dir/pele-render" "bin/$platform" ;;
             esac
           done
-          test "$(ls bin | wc -l)" -eq 5
+          test "$(ls bin | wc -l)" -eq 4
       - run: sh scripts/stage.sh dist
       - name: 推送 dist 分支
         env:
@@ -123,7 +122,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     runs-on: ${{ matrix.runner }}
     steps:
       - run: git config --global core.autocrlf false
@@ -161,7 +160,7 @@ jobs:
               *) install -m755 "$dir/pele-render" "release/$platform" ;;
             esac
           done
-          test "$(ls release | wc -l)" -eq 5
+          test "$(ls release | wc -l)" -eq 4
           git clone -q --depth 1 --branch dist "https://github.com/${GITHUB_REPOSITORY}.git" plugin
           test "$(jq -r .version plugin/.claude-plugin/plugin.json)" = "$VERSION"
           rm -rf plugin/.git
