@@ -1,7 +1,7 @@
 [package]
 name = "pele-render"
 default-run = "pele-render"
-version = "0.6.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
