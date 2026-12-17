@@ -20,7 +20,7 @@
 
 ### 发布新版本
 
-1. 同时修改 `.claude-plugin/plugin.json` 和 `Cargo.toml` 的版本号，运行 `make test`（会同步检查 `Cargo.lock`），提交并推送到 `main`。
+1. 同时修改 `.claude-plugin/plugin.json`、`Cargo.toml` 和 `Cargo.lock` 中的项目版本号，运行 `make test`，提交并推送到 `main`。
 2. 打标签 `v<版本号>` 并推送。CI 核对标签与版本号一致、版本高于 `dist` 上已发布的版本，在四个平台测试并构建后更新 `dist`，再在每个平台按用户的方式从 marketplace 安装，核对版本并实际渲染一张图。全部通过后创建 GitHub Release。
 
 ### 从 GitHub Release 下载
@@ -34,14 +34,30 @@
 
 ### 从源码安装
 
-需要 Rust 稳定版、Cargo、C 编译器、GNU Make 和 GNU coreutils。在仓库根目录执行以下命令。
+源码安装支持 Linux 和 Apple 芯片的 macOS。需要 Rust 稳定版、Cargo、C 编译器、GNU Make 和 GNU coreutils。测试还需要 jq 和 Claude Code。在仓库根目录执行以下命令。
 
 ```sh
 make test
 make install
 ```
 
-`make build` 把当前平台的渲染器放在 `bin/pele-render-<系统>-<架构>`，`bin/pele-render` 按 `uname -s` 和 `uname -m` 选择它，Windows 会话直接运行 `bin/pele-render-Windows-x86_64.exe`。源码安装脚本只支持 Linux 和 macOS。新开的 Claude Code 会话会自动加载用户目录下的 `pele-mermaid@skills-dir`。用 `claude plugin list` 查看状态。默认安装路径为 `~/.claude/skills/pele-mermaid`，设置了 `CLAUDE_CONFIG_DIR` 时使用该目录下的 `skills/pele-mermaid`。安装不会覆盖已有目录。升级或卸载时，将原插件目录移出 `skills/`，升级再执行 `make install`。只想试用时，在未安装的情况下运行 `make build` 和 `claude --plugin-dir "$PWD"`。
+`make build` 把当前平台的渲染器放在 `bin/pele-render-<系统>-<架构>`，`bin/pele-render` 按 `uname -s` 和 `uname -m` 选择它，Windows 会话直接运行 `bin/pele-render-Windows-x86_64.exe`。只想试用时，在未安装的情况下运行 `make build` 和 `claude --plugin-dir "$PWD"`。
+
+默认安装位置为 `~/.claude/skills/pele-mermaid`。若设置了 `CLAUDE_CONFIG_DIR`，则使用该配置目录下的 `skills/pele-mermaid`。新会话会加载 `pele-mermaid@skills-dir`，可用 `claude plugin list` 查看启用状态。
+
+### 升级和回滚源码安装
+
+| 命令 | 作用 |
+| --- | --- |
+| `make install` | 首次安装，目标已经存在时拒绝覆盖 |
+| `make upgrade` | 在新版源码目录执行。核对旧版归属和版本，要求新版本号更高 |
+| `make rollback` | 使用上一次升级记录中的备份恢复旧版，保留当前的额外文件 |
+
+安装器先在配置目录下组装完整插件，编译检查钩子，启动渲染器绘制一张中文图并核对文件。升级和回滚通过文件系统的原子目录交换保留原版，备份位置为配置目录下的 `backups/pele-mermaid/previous-*`。交换后再次核对内容并启动，检查失败时自动恢复。若有其他程序同时替换了安装目录，安装器保留现场并提示要核对的路径。
+
+主题快照和全局源码开关由 Claude Code 保存。安装器不修改这些设置。插件目录内额外添加的普通文件（如自定义色板）随升级和回滚保留。自带文件被修改、额外文件与新版重名、存在链接或归属不明时，先将需要保留的改动另行备份并解决冲突，再重试。新版源码安装在 `.pele-install.json` 记录自带文件摘要和上版备份。未带安装记录的 0.3.1、0.4.0、0.5.0 和 0.6.0 会按对应版本的原始资源校验，本地编译的旧渲染器随原目录备份。
+
+升级或回滚后重启会话。卸载时将插件移出 `skills/`。通过 marketplace 安装的插件使用 Claude Code 的更新命令。
 
 请 Claude 用顶层 `mermaid` 代码块回答，例如输入「请用 Mermaid 画一张从提交到发布的流程图，前后各写一句说明」。下面是可以触发渲染的回复格式。
 

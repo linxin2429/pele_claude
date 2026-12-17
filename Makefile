@@ -1,4 +1,4 @@
-.PHONY: build test install
+.PHONY: build test install upgrade rollback
 
 PLATFORM := $(shell uname -s)-$(shell uname -m)
 
@@ -16,5 +16,5 @@ test:
 	claude plugin test .
 	claude plugin validate --strict .
 
-install: build
-	sh scripts/install.sh
+install upgrade rollback: build
+	sh scripts/install.sh $@

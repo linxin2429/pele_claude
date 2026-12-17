@@ -101,7 +101,8 @@ jobs:
               *) install -m755 "$dir/pele-render" "bin/$platform" ;;
             esac
           done
-          test "$(ls bin | wc -l)" -eq 4
+          set -- bin/pele-render-*
+          test "$#" -eq 4
       - run: sh scripts/stage.sh dist
       - name: 推送 dist 分支
         env:
@@ -160,12 +161,17 @@ jobs:
               *) install -m755 "$dir/pele-render" "release/$platform" ;;
             esac
           done
-          test "$(ls release | wc -l)" -eq 4
+          set -- release/pele-render-*
+          test "$#" -eq 4
           git clone -q --depth 1 --branch dist "https://github.com/${GITHUB_REPOSITORY}.git" plugin
+          test "$(git -C plugin log -1 --format=%s)" = "dist: v${VERSION} (${GITHUB_SHA})"
           test "$(jq -r .version plugin/.claude-plugin/plugin.json)" = "$VERSION"
+          for bin in release/pele-render-*; do cmp "$bin" "plugin/bin/$(basename "$bin")"; done
           rm -rf plugin/.git
           (cd plugin && zip -qr "../release/pele-mermaid-${VERSION}.zip" .)
-          (cd release && sha256sum -- * > SHA256SUMS)
+          unzip -q "release/pele-mermaid-${VERSION}.zip" -d unpacked
+          diff -qr plugin unpacked
+          (cd release && sha256sum -- * > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: 创建 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
