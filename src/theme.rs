@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+use crate::files;
 
 type Colors = BTreeMap<String, String>;
 const MAX_BYTES: usize = 16 * 1024;
@@ -26,26 +26,12 @@ pub struct Theme {
 }
 
 fn read_theme(path: &str) -> Result<String> {
-    let path = match path.strip_prefix("~/") {
-        Some(relative) => std::env::home_dir()
-            .context("找不到用户目录")?
-            .join(relative),
-        None => PathBuf::from(path),
-    };
+    let path = files::path(path)?;
     ensure!(
         path.extension().is_some_and(|ext| ext == "json"),
         "需要 .json 文件"
     );
-    // 在同一文件描述符上检查和读取，避免路径替换和命名管道阻塞。
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path).context("无法打开主题文件")?;
-    ensure!(file.metadata()?.is_file(), "主题必须是普通文件");
+    let file = files::input(&path).context("无法打开主题文件")?;
     let mut data = String::new();
     file.take(MAX_BYTES as u64 + 1).read_to_string(&mut data)?;
     Ok(data)
@@ -93,12 +79,23 @@ fn parse(data: &str, presets: &BTreeMap<String, Colors>) -> Result<CustomTheme> 
     Ok(theme)
 }
 
+fn presets() -> Result<BTreeMap<String, Colors>> {
+    Ok(serde_json::from_str(include_str!(
+        "../palettes/builtins.json"
+    ))?)
+}
+
+pub fn names() -> Result<Vec<String>> {
+    let mut names: Vec<_> = presets()?.into_keys().collect();
+    names.push("light -> native".to_owned());
+    Ok(names)
+}
+
 pub fn from_args(args: &[String]) -> Result<Option<Theme>> {
     if args.is_empty() {
         return Ok(Some(Theme::default()));
     }
-    let mut presets: BTreeMap<String, Colors> =
-        serde_json::from_str(include_str!("../palettes/builtins.json"))?;
+    let mut presets = presets()?;
     // native 的空色板让 Pele 决定默认值。light 是旧命令和主题文件中的别名。
     presets.insert("light".to_owned(), presets["native"].clone());
     let [flag, arg] = args else {

@@ -14,6 +14,8 @@ mkdir -p "$dest/.claude-plugin" "$dest/hooks" "$dest/bin" "$dest/vendor/pele" \
 cp .claude-plugin/plugin.json "$dest/.claude-plugin/"
 cp hooks/hooks.json hooks/register.js hooks/cache.js hooks/diagrams.js hooks/state.d.ts "$dest/hooks/"
 cp scripts/pele-render.sh "$dest/bin/pele-render"
+cp scripts/pele-render.sh "$dest/bin/pele"
+cp scripts/pele.cmd "$dest/bin/pele.cmd"
 cp "$@" "$dest/bin/"
 chmod 755 "$dest/bin/"*
 cp vendor/pele/LICENSE "$dest/vendor/pele/"

@@ -10,6 +10,7 @@ use rquickjs::{CatchResultExt, CaughtError, Context, Object, Runtime};
 use serde_json::json;
 
 mod cache;
+mod cli;
 mod export;
 mod files;
 mod theme;
@@ -44,34 +45,57 @@ impl Failure {
     }
 }
 
-fn render(source: &str, theme: &theme::Theme) -> Result<Diagram> {
-    let rt = Runtime::new()?;
+impl From<anyhow::Error> for Failure {
+    fn from(error: anyhow::Error) -> Self {
+        Self::other(error)
+    }
+}
+
+fn read_source(input: impl Read) -> Result<String, Failure> {
+    // UTF-8 每个 UTF-16 单元最多占 3 字节。先检查字节数，再解码，避免误报截断的多字节字符。
+    let mut data = Vec::new();
+    input
+        .take(60_001)
+        .read_to_end(&mut data)
+        .context("无法读取 Mermaid 源码")?;
+    if data.len() > 60_000 {
+        return Err(Failure::invalid(anyhow!(
+            "Mermaid input exceeds the 20000 character limit"
+        )));
+    }
+    Ok(String::from_utf8(data).context("Mermaid 源码须为 UTF-8")?)
+}
+
+fn render(source: &str, theme: &theme::Theme) -> Result<Diagram, Failure> {
+    let rt = Runtime::new().context("无法启动 QuickJS")?;
     rt.set_max_stack_size(4 * 1024 * 1024);
     rt.set_memory_limit(64 * 1024 * 1024);
-    let context = Context::full(&rt)?;
-    context.with(|ctx| {
-        // 源码只作为字符串交给 Pele，不能拼接进执行的脚本。
-        ctx.globals().set("source", source)?;
-        ctx.globals()
-            .set("themeJson", serde_json::to_string(theme)?)?;
-        let data: Object = ctx
-            .eval(concat!(
-                include_str!("../vendor/pele/pele.global.js"),
-                "\n",
-                include_str!("render.js")
-            ))
-            .catch(&ctx)
-            .map_err(|err| match &err {
-                CaughtError::Exception(e) => {
-                    anyhow!(e.message().unwrap_or_else(|| err.to_string()))
-                }
-                _ => anyhow!("{err}"),
-            })?;
-        Ok(Diagram {
-            kind: data.get("type")?,
-            svg: data.get("svg")?,
+    let context = Context::full(&rt).context("无法初始化 QuickJS")?;
+    context
+        .with(|ctx| {
+            // 源码只作为字符串交给 Pele，不能拼接进执行的脚本。
+            ctx.globals().set("source", source)?;
+            ctx.globals()
+                .set("themeJson", serde_json::to_string(theme)?)?;
+            let data: Object = ctx
+                .eval(concat!(
+                    include_str!("../vendor/pele/pele.global.js"),
+                    "\n",
+                    include_str!("render.js")
+                ))
+                .catch(&ctx)
+                .map_err(|err| match &err {
+                    CaughtError::Exception(e) => {
+                        anyhow!(e.message().unwrap_or_else(|| err.to_string()))
+                    }
+                    _ => anyhow!("{err}"),
+                })?;
+            Ok(Diagram {
+                kind: data.get("type")?,
+                svg: data.get("svg")?,
+            })
         })
-    })
+        .map_err(Failure::invalid)
 }
 
 #[derive(Default)]
@@ -177,13 +201,7 @@ fn rasterize(svg: &str, fonts: &dyn usvg::FontResolver) -> Result<(f32, f32, Vec
     Ok((w, h, png))
 }
 
-fn draw(source: &str, theme: &theme::Theme) -> Result<Drawn> {
-    // UTF-8 每个 UTF-16 编码单元最多占 3 字节，精确字符限制由 Pele 检查。
-    ensure!(
-        source.len() <= 60_000,
-        "Mermaid input exceeds the 20000 character limit"
-    );
-    let diagram = render(source, theme)?;
+fn draw(diagram: Diagram) -> Result<Drawn> {
     let fonts = Fonts::new(usvg::FontdbResolver::system());
     let (width, height, png) = rasterize(&diagram.svg, &fonts)?;
     Ok(Drawn {
@@ -219,26 +237,21 @@ fn run() -> Result<(), Failure> {
                 .map_err(|_| Failure::other(anyhow!("命令参数必须为 UTF-8")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if let [flag, path] = args.as_slice()
-        && flag == "--save"
-    {
-        return export::save(path).map_err(Failure::other);
+    match args.as_slice() {
+        [flag, path] if flag == "--save" => return Ok(export::save(path)?),
+        [flag, rest @ ..] if flag == "--cache" => return Ok(cache::manage(rest)?),
+        [flag, rest @ ..] if flag == "--cli" => return cli::run(rest),
+        [flag, ..] if !matches!(flag.as_str(), "--theme" | "--theme-json" | "--load-theme") => {
+            return cli::run(&args);
+        }
+        _ => {}
     }
-    if let [flag, rest @ ..] = args.as_slice()
-        && flag == "--cache"
-    {
-        return cache::manage(rest).map_err(Failure::other);
-    }
-    let Some(theme) = theme::from_args(&args).map_err(Failure::other)? else {
+    let Some(theme) = theme::from_args(&args)? else {
         return Ok(());
     };
-    let mut source = String::new();
-    io::stdin()
-        .take(60_001)
-        .read_to_string(&mut source)
-        .map_err(|err| Failure::other(err.into()))?;
-    let drawn = draw(&source, &theme).map_err(Failure::invalid)?;
-    deliver(drawn).map_err(Failure::other)
+    let source = read_source(io::stdin().lock())?;
+    let drawn = draw(render(&source, &theme)?).map_err(Failure::invalid)?;
+    Ok(deliver(drawn)?)
 }
 
 fn main() -> ExitCode {

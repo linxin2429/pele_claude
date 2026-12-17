@@ -1,27 +1,18 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::cache;
+use crate::{cache, files};
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Request {
     Source { source: String },
     Image { url: String, sha256: String },
-}
-
-pub fn path(value: &str) -> Result<PathBuf> {
-    Ok(match value.strip_prefix("~/") {
-        Some(relative) => std::env::home_dir()
-            .context("找不到用户目录")?
-            .join(relative),
-        None => PathBuf::from(value),
-    })
 }
 
 pub fn extension(path: &Path) -> String {
@@ -70,7 +61,7 @@ pub fn write_new(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 pub fn save(value: &str) -> Result<()> {
-    let dest = path(value)?;
+    let dest = files::path(value)?;
     let ext = extension(&dest);
     // 20,000 个 UTF-16 单元全部转为 JSON 转义后也不超过 128 KiB。
     let mut bytes = Vec::new();

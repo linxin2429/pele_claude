@@ -30,7 +30,7 @@
 | 文件 | 内容 |
 | --- | --- |
 | `pele-mermaid-<版本>.zip` | 与 marketplace 安装内容相同的完整插件。解压到 `~/.claude/skills/pele-mermaid` 后，新会话会自动加载 |
-| `pele-render-<系统>-<架构>` | 单独的渲染器。从标准输入读入 Mermaid 源码，输出含 PNG（Base64）和本地 SVG、PNG 路径的 JSON |
+| `pele-render-<系统>-<架构>` | 独立渲染器。支持命令行子命令，无参数时从标准输入读入 Mermaid 源码，输出含 PNG（Base64）和本地 SVG、PNG 路径的 JSON |
 
 ### 从源码安装
 
@@ -58,6 +58,22 @@ flowchart LR
 
 修复后重新测试。
 ````
+
+## 命令行工具
+
+从源码执行 `make build` 后可直接使用 `bin/pele`。已安装的插件也在其 `bin/` 目录中提供 `pele`，Windows 使用 `pele.cmd`。将该目录加入 `PATH` 后，可在没有启动 Claude Code 的环境中运行以下命令。单独下载的渲染器也接受相同子命令，将 `pele` 换成可执行文件的路径即可。
+
+```sh
+pele render architecture.mmd -o architecture.svg
+pele render architecture.mmd -o architecture.png --theme github
+pele check architecture.mmd
+pele themes
+pele --version
+```
+
+输入为只含 Mermaid 源码的 UTF-8 文件，最多 20,000 个 UTF-16 单元。默认使用 `native`，`themes` 列出七套内置名称和 `light` 别名。`render` 按文件扩展名选择格式，输出目录须已存在，不会覆盖已有文件。SVG 输出和 `check` 都不加载系统字体或生成 PNG。`check` 使用同一套 Pele 解析和布局逻辑，不写入图片。PNG 输出使用与终端插件相同的字体和缩放规则，缺字提示写入标准错误。
+
+退出码为 `0` 表示成功，`1` 表示参数、文件或运行环境错误，`2` 表示图表错误。原有 `bin/pele-render` 无参数调用仍使用标准输入和 JSON 协议。
 
 ## 阅读图表
 

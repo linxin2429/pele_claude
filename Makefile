@@ -6,6 +6,7 @@ build:
 	cargo build --release --locked --target-dir target
 	install -Dm755 target/release/pele-render bin/pele-render-$(PLATFORM)
 	install -Dm755 scripts/pele-render.sh bin/pele-render
+	install -Dm755 scripts/pele-render.sh bin/pele
 
 test:
 	sh scripts/check-version.sh

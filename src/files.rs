@@ -1,6 +1,29 @@
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+pub fn path(value: &str) -> Result<PathBuf> {
+    Ok(match value.strip_prefix("~/") {
+        Some(relative) => std::env::home_dir()
+            .context("找不到用户目录")?
+            .join(relative),
+        None => PathBuf::from(value),
+    })
+}
+
+/// 用户指定的输入可以是指向普通文件的链接。打开管道时避免等待写入端。
+pub fn input(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    regular(&options, path)
+}
 
 /// 缓存中不跟随符号链接，也不能因同名管道而阻塞。
 pub fn open_regular(path: &Path, write: bool) -> io::Result<File> {
@@ -17,6 +40,10 @@ pub fn open_regular(path: &Path, write: bool) -> io::Result<File> {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    regular(&options, path)
+}
+
+fn regular(options: &OpenOptions, path: &Path) -> io::Result<File> {
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("需要普通文件"));
