@@ -65,6 +65,135 @@ test('关闭 showSource 后只显示渲染图和链接', { options: { showSource
   await ui.unmount()
 })
 
+test('两种视口下的横向缩略图、纵向可读图与 Image 尺寸边界', async ($, on) => {
+  const shapes: Record<string, number[]> = {
+    wide: [1448, 64], tall: [116, 928], small: [64, 32], long: [116, 24544], square: [9000, 9000],
+  }
+  let calls = 0
+  on('process.run', (_, e) => {
+    calls++
+    const source = e.init?.stdin ?? ''
+    const [width, height] = shapes[source]
+    return diagram(source, { width, height })
+  })
+  const run = (mode: string) => $.command.run({ command: 'pele', args: 'view ' + mode })
+  const check = async (source: string, columns: number, rows: number, size: number[]) => {
+    const ui = await $.ui.mount({ ...block, viewport: { columns, rows }, props: { ...block.props, source } })
+    const image = await ui.find({ type: 'Image' })
+    expect([image?.props.columns, image?.props.rows]).toEqual(size)
+    expect(image?.props.alt).toBe('Mermaid · flowchart')
+    const links = await ui.findAll({ type: 'Link' })
+    expect(links.map(link => link.props.href)).toEqual([
+      `file:///tmp/${source}/diagram.svg`, `file:///tmp/${source}/diagram.png`,
+    ])
+    expect(links[0].props.label).toMatch(/查看原图.*SVG/)
+    expect(links[1].props.label).toBe('PNG')
+    await ui.unmount()
+  }
+  await check('wide', 80, 30, [74, 2])
+  await check('wide', 120, 40, [114, 3])
+  await check('tall', 80, 30, [6, 24])
+  await check('tall', 120, 40, [9, 34])
+  expect((await run('readable')).text).toMatch(/readable/)
+  await check('wide', 80, 30, [74, 2])
+  await check('tall', 80, 30, [15, 58])
+  await check('tall', 120, 40, [15, 58])
+  await check('tall', 4, 5, [1, 4])
+  await check('long', 120, 40, [2, 255])
+  await check('square', 640, 640, [255, 128])
+  await check('small', 120, 40, [8, 2])
+  expect((await run('fit')).text).toMatch(/fit/)
+  await check('tall', 80, 30, [6, 24])
+  await check('small', 3, 2, [1, 1])
+  expect(calls).toBe(5)
+})
+
+test('刷新只使当前配色失效，按需更新缺字提示、PNG 和链接，环境错误可重试', async ($, on) => {
+  let calls = 0
+  const nextPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  on('store.get', () => ({ value: undefined, version: 0 }))
+  on('store.set', () => ({ value: { isSet: true, version: 1 } }))
+  on('process.run', (_, e) => {
+    calls++
+    if (e.argv[2] === 'nord') return diagram('nord')
+    if (calls === 1) return diagram('missing', { warning: '缺少中文字体' })
+    if (calls === 4) return failure(1, '磁盘只读')
+    return diagram('new', { png: nextPng })
+  })
+  const run = (args: string) => $.command.run({ command: 'pele', args })
+  const ui = await $.ui.mount(block)
+  expect(await ui.find({ type: 'Text', text: /缺少中文字体/ })).toBeDefined()
+  await run('nord')
+  expect((await ui.find({ type: 'Link' }))?.props.href).toBe('file:///tmp/nord/diagram.svg')
+  await run('native')
+  expect((await ui.find({ type: 'Image' }))?.props.source).toEqual({ png })
+  expect((await run('view refresh')).text).toMatch(/刷新/)
+  expect((await ui.find({ type: 'Image' }))?.props.source).toEqual({ png: nextPng })
+  expect(await ui.find({ type: 'Text', text: /缺少中文字体/ })).toBeUndefined()
+  expect((await ui.findAll({ type: 'Link' })).map(link => link.props.href))
+    .toEqual(['file:///tmp/new/diagram.svg', 'file:///tmp/new/diagram.png'])
+  await run('nord')
+  expect((await ui.find({ type: 'Link' }))?.props.href).toBe('file:///tmp/nord/diagram.svg')
+  expect(calls).toBe(3)
+  await run('native')
+  await run('view refresh')
+  expect(await ui.find({ type: 'Text', text: /磁盘只读/ })).toBeDefined()
+  expect(await ui.keepsBeneath()).toBe(true)
+  await ui.unmount()
+  const retry = await $.ui.mount(block)
+  expect((await retry.find({ type: 'Image' }))?.props.source).toEqual({ png: nextPng })
+  await retry.unmount()
+  expect(calls).toBe(5)
+  await run('view refresh')
+  expect(calls).toBe(5)
+})
+
+test('刷新后旧请求晚到不能替换新图', async ($, on) => {
+  let ready!: () => void
+  const started = new Promise<void>(resolve => { ready = resolve })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let calls = 0
+  on('process.run', async () => {
+    if (++calls === 1) {
+      ready()
+      await gate
+      return diagram('old')
+    }
+    return diagram('fresh')
+  })
+  const late = $.ui.mount(block)
+  await started
+  try {
+    const answer = await $.command.run({ command: 'pele', args: 'view refresh' })
+    expect(answer.text).toMatch(/刷新/)
+    const fresh = await $.ui.mount({ ...block, viewport: { columns: 120, rows: 40 } })
+    expect((await fresh.find({ type: 'Link' }))?.props.href).toBe('file:///tmp/fresh/diagram.svg')
+    await fresh.unmount()
+  } finally {
+    release()
+  }
+  const ui = await late
+  expect((await ui.find({ type: 'Link' }))?.props.href).toBe('file:///tmp/fresh/diagram.svg')
+  await ui.unmount()
+  expect(calls).toBe(2)
+})
+
+test('会话视图经插件重载保留，清空对话后恢复 fit', async ($, on) => {
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('command.register', () => ({ value: undefined }))
+  on('store.get', (_, e) => ({ value: undefined, ...(e.isVersioned ? { version: 0 } : {}) }))
+  const start = () => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const run = (args: string) => $.command.run({ command: 'pele', args })
+  await start()
+  expect((await run('view readable')).text).toMatch(/readable/)
+  await start()
+  expect((await run('')).text).toMatch(/当前 readable/)
+  await $.session.end({ reason: 'clear', sessionId: 'old', resume: { id: 'old' } })
+  expect((await run('')).text).toMatch(/当前 fit/)
+})
+
 test('恢复主题、切换、导入路径含空格的主题和移除，原图按主题重绘', async ($, on) => {
   let saved: unknown = { current: 'nord', custom: [] }
   let version = 3
@@ -335,6 +464,37 @@ test('失败时保留源码和原始错误', async ($, on) => {
   await ui.unmount()
 })
 
+test('渲染诊断保留行号、中文、缩进和指示符，去掉控制字符并限制长度',
+  { options: { showSource: false } }, async ($, on) => {
+  const errors = [
+    'Error: Parse error on line 2:\r\n A[\r\n---^\r\nExpecting \'SQE\', got \'$end\'\n',
+    'Error: No diagram type detected for the given text.\n',
+    '\x1b[31m意外错误\x1b[0m\x00\x07\x9b\u202e\n   缩进保留\n' + '长'.repeat(8000),
+    'process timed out after 10000 ms',
+  ]
+  on('process.run', (_, e) => failure(2, errors[Number(e.init?.stdin)]))
+  for (const index of [0, 1, 2, 3]) {
+    const ui = await $.ui.mount({ ...block, props: { ...block.props, source: String(index) } })
+    expect(await ui.keepsBeneath()).toBe(true)
+    const text = (await ui.find({ type: 'Text', text: /Pele 渲染失败/ }))?.text ?? ''
+    if (index === 0) {
+      expect(text).toMatch(/Parse error on line 2:\n A\[\n---\^\nExpecting 'SQE', got '\$end'/)
+      expect(text).toMatch(/第 2 行/)
+    } else {
+      expect(text).not.toMatch(/第 \d+ [行列]/)
+    }
+    if (index === 1) expect(text).toMatch(/No diagram type detected.*\n.*图表类型/)
+    if (index === 2) {
+      expect(text).toMatch(/意外错误\n   缩进保留/)
+      expect(text).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]|\[31m/)
+      expect(text.length <= 2100).toBe(true)
+      expect(text.endsWith('…')).toBe(true)
+    }
+    if (index === 3) expect(text).toMatch(/timed out after 10000 ms/)
+    await ui.unmount()
+  }
+})
+
 test('图本身的失败在本会话缓存，运行环境的失败允许重试', async ($, on) => {
   const calls: Record<string, number> = {}
   on('process.run', (_, e) => {
@@ -518,6 +678,21 @@ test('/pele source 查看和修改 showSource 设置', async ($, on) => {
     ['pele-mermaid@skills-dir.showSource', false], ['pele-mermaid@skills-dir.showSource', true],
   ])
   expect((await run('')).text).toMatch(/source on\|off/)
+})
+
+test('Claude Code 2.1.351 的设置行使用短键和带来源的插件标识', async ($, on) => {
+  const key = 'pele-mermaid.showSource'
+  on('config.list', () => ({ value: [
+    { key: 'another.showSource', value: true, provider: { plugin: 'pele-mermaid-x@skills-dir', tier: 'user' } },
+    { key, value: false, provider: { plugin: 'pele-mermaid@skills-dir', tier: 'user' } },
+  ] }))
+  on('config.set', (_, e) => {
+    expect(e.key).toBe(key)
+    return { value: e.value }
+  })
+  const run = (args: string) => $.command.run({ command: 'pele', args })
+  expect((await run('source')).text).toBe('源码显示 · off')
+  expect((await run('source on')).text).toBe('源码显示 · on')
 })
 
 base('Windows 会话直接运行 exe 渲染器', async ($, on) => {

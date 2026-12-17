@@ -62,7 +62,7 @@ async function measure(root, name) {
   }, { showSource: true })
   const render = async (source, columns) => {
     const result = await draw($, {
-      props: { source, language: 'mermaid', isClosed: true }, viewport: { rows: 30, columns },
+      surface: 'terminal', props: { source, language: 'mermaid', isClosed: true }, viewport: { rows: 30, columns },
     }, () => ({}))
     if (!result.children.some(item => item?.source?.png)) throw new Error(JSON.stringify(result))
   }

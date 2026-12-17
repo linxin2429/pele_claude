@@ -4,6 +4,7 @@ const builtins = ['native', 'flexoki-light', ...darkThemes]
 const reserved = new Set([...builtins, 'light', 'list', 'load', 'remove', 'source'])
 const initial = { current: 'light', custom: [] }
 const storeKey = 'themes'
+const viewState = { plugin: 'pele-mermaid', key: 'view' }
 // 同时运行的渲染进程上限。单图峰值约 57 MiB，多图同时出现时排队。
 const maxRenders = 4
 const maxEntries = 32
@@ -15,7 +16,7 @@ let running = 0
 const waiting = []
 
 function newSession() {
-  return { pending: new Map(), completed: new Map(), bytes: 0 }
+  return { pending: new Map(), completed: new Map(), bytes: 0, view: 'fit' }
 }
 
 // 兼容旧版允许的同名快照。只在下一次成功保存设置时写入新名称。
@@ -45,8 +46,28 @@ function selection({ current, custom }) {
   return { name: current, args, key: JSON.stringify(args) }
 }
 
+function plainText(value) {
+  return String(value)
+    .replace(/\x1b\][^\x1b\x07]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\r\n?/g, '\n').replace(/\t/g, '    ')
+    .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
+}
+
 function errorText(error) {
-  return String(error.message ?? error).replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').slice(0, 600)
+  return plainText(error.message ?? error).replace(/\n+/g, ' ').slice(0, 600)
+}
+
+function diagnostic(error) {
+  const message = plainText(error.message ?? error).trimEnd()
+  const line = message.match(/^(?:Error: )?Parse error on line (\d+):/)
+  let hint = ''
+  if (line) hint = `请检查第 ${line[1]} 行附近的 Mermaid 语法。`
+  else if (/^(?:Error: )?No diagram type detected/.test(message)) hint = '未识别图表类型，请检查开头的声明。'
+  else if (/^(?:Error: )?Mermaid input exceeds the 20000 character limit/.test(message)) {
+    hint = '请把图表源码缩短到 20,000 个字符以内。'
+  }
+  const text = hint ? `${message}\n${hint}` : message
+  return text.length <= 2048 ? text : text.slice(0, 2047) + '…'
 }
 
 async function limited(task) {
@@ -77,7 +98,7 @@ async function runRenderer($, args, source, needed) {
     { stdin: source, timeoutMs: 10000 },
   )
   if (result.exitCode !== 0) {
-    const error = new Error(result.stderr.trim() || `pele-render 退出码 ${result.exitCode}`)
+    const error = new Error(result.stderr.slice(0, 4096).trimEnd() || `pele-render 退出码 ${result.exitCode}`)
     // 退出码 2 表示失败由图本身决定，同一主题下重试结果相同。
     error.isDiagramError = result.exitCode === 2
     throw error
@@ -87,13 +108,39 @@ async function runRenderer($, args, source, needed) {
 }
 
 async function sourceCommand($, value) {
+  // 宿主可在 provider.plugin 或设置键中附加 @skills-dir、@marketplace 来源。
   const row = (await $.config.list())
-    .find(item => item.provider.plugin === $.plugin.name && item.key.endsWith('.showSource'))
+    .find(item => item.provider.plugin.split('@')[0] === $.plugin.name && item.key.endsWith('.showSource'))
   if (!row) throw new Error('找不到 showSource 设置')
   if (!value) return `源码显示 · ${row.value ? 'on' : 'off'}`
-  const { deny } = await $.config.set({ key: row.key, value: value === 'on' })
+  const { deny, value: saved } = await $.config.set({ key: row.key, value: value === 'on' })
   if (deny) throw new Error(deny)
+  if (saved !== (value === 'on')) throw new Error('宿主未应用所选的源码显示设置')
   return `源码显示 · ${value}`
+}
+
+async function viewCommand($, mode) {
+  if (mode === 'refresh') {
+    if (active.error) throw new Error(active.error)
+    for (const [key, entry] of session.completed) {
+      if (entry.theme.key === active.key) forget(key)
+    }
+    for (const [key, job] of session.pending) {
+      if (job.theme === active.key) session.pending.delete(key)
+    }
+    // 即使配色不变，旧请求恢复执行时也要重新取得本轮结果。
+    active = { ...active }
+    $.ui.invalidate('ui.render')
+    return `已请求刷新 · ${active.name}，按显示需要重新渲染`
+  }
+  if (mode !== 'readable' && mode !== 'fit') throw new Error('用法 /pele view readable|fit|refresh')
+  if (session.view !== mode) {
+    // 修改 showSource 会热重载插件。仅让宿主在本会话保留视图，不写入消息。
+    await $.state.set(viewState, mode)
+    session.view = mode
+    $.ui.invalidate('ui.render')
+  }
+  return `本会话视图 · ${mode}`
 }
 
 async function themeCommand($, args) {
@@ -108,6 +155,7 @@ async function themeCommand($, args) {
       ...(custom.length ? [`自定义 · ${custom.map(item => item.name).join('  ')}`] : []),
       '/pele <名称> 切换  ·  /pele load <路径.json> 导入并使用  ·  /pele remove <名称> 移除',
       '/pele source on|off 显示或隐藏图上方的 Mermaid 源码',
+      `/pele view readable|fit 纵向滚动或适应一屏（当前 ${session.view}） · /pele view refresh 刷新当前配色的图片`,
     ].join('\n')
   }
 
@@ -208,7 +256,7 @@ async function renderDiagram($, source) {
 function imageSize(width, height, viewport) {
   // 以 8 × 16 像素的字符格估算尺寸，为消息缩进和链接留出空间。
   const maxCols = Math.max(1, Math.min(255, (viewport?.columns ?? 80) - 6))
-  const maxRows = Math.max(1, Math.min(255, (viewport?.rows ?? 30) - 6))
+  const maxRows = session.view === 'readable' ? 255 : Math.max(1, Math.min(255, (viewport?.rows ?? 30) - 6))
   const scale = Math.min(1, maxCols * 8 / width, maxRows * 16 / height)
   return {
     columns: Math.max(1, Math.round(width * scale / 8)),
@@ -224,20 +272,22 @@ export function register(on, options) {
       session = newSession()
       try {
         active = selection(settings(await $.store.get(storeKey)))
+        if ((await $.state.get(viewState)).value === 'readable') session.view = 'readable'
       } catch (error) {
         active = { error: errorText(error) }
       }
       await $.command.register({
-        name: 'pele', description: '查看、切换或导入 Mermaid 图表主题，开关源码显示',
-        argumentHint: '[名称 | load 路径.json | remove 名称 | source on|off]',
+        name: 'pele', description: '设置 Mermaid 主题、源码和视图，刷新图片',
+        argumentHint: '[名称 | load 路径.json | remove 名称 | source on|off | view readable|fit|refresh]',
       })
     }
     return next(e)
   })
 
-  on('session.end', ($, e, next) => {
+  on('session.end', async ($, e, next) => {
     // /clear 和窗口内恢复其他会话不会再次触发 session.start。
     session = newSession()
+    if (e.reason === 'clear' || e.reason === 'resume') await $.state.set(viewState, 'fit')
     return next(e)
   })
 
@@ -246,8 +296,10 @@ export function register(on, options) {
     changing = true
     const args = e.args.trim()
     const source = args.match(/^source(?:\s+(on|off))?$/)
+    const view = args.match(/^view\s+(.+)$/)
     try {
-      const text = source ? await sourceCommand($, source[1]) : await themeCommand($, args)
+      const text = source ? await sourceCommand($, source[1])
+        : view ? await viewCommand($, view[1]) : await themeCommand($, args)
       return { text, isTextDisplayOnly: true }
     } catch (error) {
       return { text: `Pele 操作失败 · ${errorText(error)}`, isTextDisplayOnly: true }
@@ -258,28 +310,33 @@ export function register(on, options) {
 
   on('ui.render', { component: 'CodeBlock', props: { language: 'mermaid' } }, async ($, e, next) => {
     const { isClosed, source } = e.props
-    if (!isClosed) return next(e)
+    if (e.surface !== 'terminal' || !isClosed) return next(e)
 
     const { Box, Image, Link, Text } = $.ui.resolve(e)
     try {
       const { png, width, height, type, url, pngUrl, warning } = await renderDiagram($, source)
+      const size = imageSize(width, height, e.viewport)
       return Box({
         flexDirection: 'column',
         children: [
           // 源码由 Claude Code 原样绘制，终端选择复制时与普通代码块一致。
           ...(showSource ? [await next(e)] : []),
-          ...(warning ? [Text({ color: 'yellow', children: [`Pele · ${warning}`] })] : []),
+          ...(warning ? [Text({ color: 'yellow', children: [`Pele · ${plainText(warning)}`] })] : []),
           Image({
             source: { png },
             alt: `Mermaid · ${type}`,
-            ...imageSize(width, height, e.viewport),
+            ...size,
           }),
-          Link({ href: url }),
-          Link({ href: pngUrl }),
+          Text({ children: [
+            ...(width > size.columns * 8 + 4 ? ['缩略图 · '] : []),
+            Link({ href: url, label: '查看原图（SVG）' }),
+            ' · ',
+            Link({ href: pngUrl, label: 'PNG' }),
+          ] }),
         ],
       })
     } catch (error) {
-      const message = errorText(error)
+      const message = diagnostic(error)
       return Box({
         flexDirection: 'column',
         children: [

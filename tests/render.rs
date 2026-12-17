@@ -104,11 +104,12 @@ fn draw_with(source: &str, args: &[&str]) -> (Value, String) {
     for entry in [&path as &Path, &png, parent] {
         assert_private(entry);
     }
-    assert_eq!(
-        fs::read(png).unwrap(),
-        STANDARD.decode(result["png"].as_str().unwrap()).unwrap()
-    );
-    (result, fs::read_to_string(path).unwrap())
+    let svg = fs::read_to_string(&path).unwrap();
+    let bytes = STANDARD.decode(result["png"].as_str().unwrap()).unwrap();
+    assert_eq!(fs::read(&png).unwrap(), bytes);
+    assert!(path.ends_with(cache_name(svg.as_bytes(), "svg")));
+    assert!(png.ends_with(cache_name(&bytes, "png")));
+    (result, svg)
 }
 
 fn pixels(data: &Value) -> Pixmap {
@@ -333,6 +334,49 @@ fn renders_chinese_flowchart_offline() {
 }
 
 #[test]
+fn renders_chinese_labels_in_seven_families_on_light_and_dark_backgrounds() {
+    let examples = [
+        ("flowchart TD\n A[订单] --> B[完成]", "flowchart", "订单"),
+        (
+            "sequenceDiagram\n 用户->>服务: 提交订单",
+            "sequence",
+            "提交订单",
+        ),
+        ("pie\n \"查询\" : 3\n \"提交\" : 6", "pie", "查询"),
+        ("erDiagram\n USER ||--o{ ORDER : 下单", "er", "下单"),
+        ("classDiagram\n class Order[\"订单\"]", "class", "订单"),
+        (
+            "gantt\n title 项目计划\n dateFormat YYYY-MM-DD\n 写入订单 :a1, 2026-01-02, 2d",
+            "gantt",
+            "写入订单",
+        ),
+        (
+            "stateDiagram-v2\n [*] --> 待处理\n 待处理 --> 已完成",
+            "state",
+            "已完成",
+        ),
+    ];
+    for (theme, bg) in [("flexoki-light", "#fffcf0"), ("github", "#0d1117")] {
+        for (source, kind, label) in examples {
+            let (data, svg) = draw_with(source, &["--theme", theme]);
+            assert_eq!(data["type"], kind);
+            assert!(svg.contains(label), "{theme} {kind}");
+            assert!(svg.contains(&format!(r#"fill="{bg}""#)), "{theme} {kind}");
+            assert!(has_color(&pixels(&data), bg), "{theme} {kind}");
+            if let Some(warning) = data["warning"].as_str() {
+                assert!(warning.contains("字体"), "{theme} {kind} {warning}");
+            }
+            #[cfg(target_os = "linux")]
+            assert!(
+                data["warning"].is_null(),
+                "{theme} {kind}: {}",
+                data["warning"]
+            );
+        }
+    }
+}
+
+#[test]
 fn preserves_label_text_and_escapes_xml() {
     let (data, svg) = draw("sequenceDiagram\n Alice->>Bob: var(--_fg) & hello");
     assert_eq!(data["type"], "sequence");
@@ -352,6 +396,12 @@ fn rejects_invalid_and_oversized_diagrams_without_files() {
         assert!(out.stdout.is_empty());
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(stderr.contains(error), "{stderr}");
+        if input.ends_with(" A[") {
+            assert!(
+                stderr.contains("Parse error on line 2:\n A[\n---^\n"),
+                "{stderr}"
+            );
+        }
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }
