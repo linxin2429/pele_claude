@@ -16,12 +16,21 @@
 
 安装的是 `dist` 分支上的预编译插件，包含 Linux x86_64、Linux aarch64、macOS arm64、macOS x86_64 和 Windows x86_64 的渲染器。Windows 上的 Claude Code 终端多半不能直接显示图片，可打开图下方的 SVG 或 PNG 链接查看。
 
-更新已安装的插件时，在 `/plugin` 中更新 marketplace 或重新安装。Claude Code 按版本号缓存插件，每个版本的内容在发布后不再改变。
+第三方 marketplace 默认不自动更新。在 `/plugin` 的 **Marketplaces** 标签中选择 `pele-mermaid` 并打开自动更新后，Claude Code 会在交互会话发出第一条消息后的十分钟内检查新版本并下载，运行 `/reload-plugins` 或下次启动时生效。也可以随时用 `claude plugin update pele-mermaid@pele-mermaid` 手动更新。Claude Code 按版本号判断是否有更新，每个版本的内容发布后不再改变。
 
 ### 发布新版本
 
 1. 同时修改 `.claude-plugin/plugin.json` 和 `Cargo.toml` 的版本号，运行 `make test`（会同步检查 `Cargo.lock`），提交并推送到 `main`。
-2. 打标签 `v<版本号>` 并推送。CI 核对标签与版本号一致、版本高于 `dist` 上已发布的版本，在五个平台测试并构建后更新 `dist`，再在每个平台按用户的方式从 marketplace 安装，核对版本并实际渲染一张图。
+2. 打标签 `v<版本号>` 并推送。CI 核对标签与版本号一致、版本高于 `dist` 上已发布的版本，在五个平台测试并构建后更新 `dist`，再在每个平台按用户的方式从 marketplace 安装，核对版本并实际渲染一张图。全部通过后创建 GitHub Release。
+
+### 从 GitHub Release 下载
+
+每个 [Release](https://github.com/linxin2429/pele_claude/releases) 附带以下文件，`SHA256SUMS` 列出它们的校验和。
+
+| 文件 | 内容 |
+| --- | --- |
+| `pele-mermaid-<版本>.zip` | 与 marketplace 安装内容相同的完整插件。解压到 `~/.claude/skills/pele-mermaid` 后，新会话会自动加载 |
+| `pele-render-<系统>-<架构>` | 单独的渲染器。从标准输入读入 Mermaid 源码，输出含 PNG（Base64）和本地 SVG、PNG 路径的 JSON |
 
 ### 从源码安装
 

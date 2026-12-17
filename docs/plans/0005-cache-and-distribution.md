@@ -29,3 +29,4 @@ VERIFY: make test；挂载测试覆盖失败缓存、同源去重、并发上限
 - 钩子按 `$.session.info().platform` 选择渲染器，Windows 直接运行 exe。
 - 只有 `v<版本号>` 标签发布 dist。CI 核对标签、plugin.json、Cargo.toml、Cargo.lock 一致，拒绝不高于已发布版本的发布；发布后在五个平台用独立配置目录从 marketplace 安装，核对版本并渲染。原因是 Claude Code 按版本号缓存插件，`plugins/cache/<marketplace>/<plugin>/<版本>`，同版本的新内容不会到达已安装的用户。
 - 本地用只生成空目标文件的替身编译器完成了 Windows 目标的 clippy（含测试），未在 Windows 上运行。
+- release 任务在 dist 发布且五个平台的 marketplace 安装验证通过后运行，附五个平台渲染器、从 dist 分支打包的插件 zip 和 SHA256SUMS，说明由 GitHub 按提交自动生成。
