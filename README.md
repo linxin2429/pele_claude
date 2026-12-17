@@ -107,7 +107,7 @@ flowchart LR
 
 文件为不超过 16 KiB 的 UTF-8 JSON。`name` 以小写英文字母开头，允许小写英文字母、数字和短横线，最长 32 个字符。内置名称和 `list`、`load`、`remove`、`source` 为保留字。`base` 选上表中的内置名称，`colors` 只填写要覆盖的变量，完整列表见[内置色板](palettes/builtins.json)。颜色使用 `#RRGGBB`，圆角 `--pele-radius` 使用 `0px` 到 `32px` 的整数值。可选的 `transparent` 默认为 `false`，开启后仅画布透明，图中标签仍可使用背景色。图中显式指定的颜色优先。主题文件只含数据，插件不执行其中的代码。
 
-若已导入的主题与新增内置名称重名，`/pele` 会给自定义主题加上 `-custom` 后缀，必要时再加编号。选中状态和配色保持不变。下次保存主题设置时记录新名称，原 JSON 文件不变。
+若旧主题与内置名称或保留字重名，`/pele` 会给自定义主题加上 `-custom` 后缀，必要时再加编号。例如已存在 `source-custom` 时，旧主题 `source` 会显示为 `source-custom-2`。选中状态和配色保持不变。下次成功保存主题设置时记录新名称，原 JSON 文件不变。重新导入这类文件前需在 JSON 中改用新名称。
 
 配色参考 [Pele README 的浅色示例](https://github.com/obsidianmd/pele#theme)、[ob-pele](https://github.com/wangjia15/ob-pele/blob/main/styles.css) 和 [mermaid-pele-preview 的 Gruvbox](https://github.com/pdanpdan/mermaid-pele-preview/blob/main/examples/themes/gruvbox.json)（[MIT 许可](palettes/gruvbox-LICENSE)）。这些变量对应 [Pele 的主题接口](https://pele.run/theming)。
 
@@ -135,8 +135,10 @@ Herdr 需要启用 `[experimental]` 下的 `kitty_graphics = true`，Claude Code
 
 ## 数据与验证
 
-每张未缓存的图通过标准输入交给独立的本机 Rust 进程，渲染后退出。最多 4 个进程并行，其余排队，单个进程的内存峰值约 57 MiB。同一张图同时出现多次时只渲染一次。每个会话缓存最近 8 张图的结果，包括由图本身导致的失败，供终端重排时复用。
+每张未缓存的图通过标准输入交给独立的本机 Rust 进程，渲染后退出。最多 4 个进程并行，其余排队。同一主题快照下相同源码的请求共用一次渲染。各主题共享会话内最近使用的 32 项结果，包括由图本身导致的失败。缓存中的 PNG 按解码后大小合计不超过 16 MiB，达到任一上限时先淘汰最久未使用的结果。排队和执行中的请求单独管理。
 
-二进制内嵌 QuickJS 和 [Pele 1.13.0](https://www.npmjs.com/package/pele/v/1.13.0) 的原版 `dist/pele.global.js`，源码仓库中的发行文件和 MIT 许可位于 `vendor/pele/`。Pele 禁用图中链接和外部图片，生成 SVG 后由 resvg 转为 PNG。渲染无需网络。SVG 和 PNG 保存在系统临时目录下当前用户独占的 `pele-<uid>/`（Windows 为 `%TEMP%\pele\`）中，各自按文件内容的哈希命名，同一张图复用同一组文件，已有文件不会被覆盖。该目录最多保留最近 128 个文件，更早的在下次渲染时删除。文件包含图中文字，可随时删除。
+二进制内嵌 QuickJS 和 [Pele 1.13.0](https://www.npmjs.com/package/pele/v/1.13.0) 的原版 `dist/pele.global.js`，源码仓库中的发行文件和 MIT 许可位于 `vendor/pele/`。Pele 禁用图中链接和外部图片，生成 SVG 后由 resvg 转为 PNG。渲染无需网络。SVG 和 PNG 保存在系统临时目录下当前用户独占的 `pele-<uid>/`（Windows 为 `%TEMP%\pele\`）中，各自按文件内容的哈希命名。复用前核对文件字节，遇到同名异内容会报错并保留原文件。自动清理以最近 128 个输出文件为目标，正在交付和最近 60 秒内写入或复用的文件受保护，可能暂时超过该数量。图片包含图中文字，临时链接会随正常淘汰而失效。
 
 运行 `make test` 检查渲染器、插件挂载、清单和钩子。CI 在四个平台上运行 Rust 检查，用 Claude Code 2.1.351 运行插件测试，并检查各处版本号一致。手动验证时，用上面的示例查看图片和链接，再执行两次 `/copy`，分别选择完整回复和单个代码块，检查围栏、缩进及前后文字。
+
+在 Linux 上执行 `make build` 后，可用 Node.js 22.7+ 运行 `node scripts/bench.mjs`。基准在独立进程中调用真实钩子和渲染器，比较首次绘制与改变视口宽度后的耗时、调用次数和采样内存。

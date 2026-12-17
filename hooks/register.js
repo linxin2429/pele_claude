@@ -1,21 +1,31 @@
 const darkThemes = ['github', 'gruvbox', 'tokyo', 'nord', 'flexoki']
 const builtins = ['native', 'flexoki-light', ...darkThemes]
+// 与 src/theme.rs 的导入校验一致。仅带参数的子命令仍可作为主题名称。
+const reserved = new Set([...builtins, 'light', 'list', 'load', 'remove', 'source'])
 const initial = { current: 'light', custom: [] }
 const storeKey = 'themes'
 // 同时运行的渲染进程上限。单图峰值约 57 MiB，多图同时出现时排队。
 const maxRenders = 4
+const maxEntries = 32
+const maxBytes = 16 * 1024 * 1024
 let active = selection(initial)
+let session = newSession()
 let changing = false
 let running = 0
 const waiting = []
 
-// 旧版允许自定义主题使用新内置名。保留它的配色和选中状态，不覆盖已有快照。
+function newSession() {
+  return { pending: new Map(), completed: new Map(), bytes: 0 }
+}
+
+// 兼容旧版允许的同名快照。只在下一次成功保存设置时写入新名称。
 function settings({ current, custom } = initial) {
   const names = new Set(custom.map(item => item.name))
   const themes = custom.map(item => {
-    if (!builtins.includes(item.name)) return item
+    if (!reserved.has(item.name)) return item
     let name = `${item.name}-custom`
     for (let i = 2; names.has(name); i++) name = `${item.name}-custom-${i}`
+    names.add(name)
     if (current === item.name) current = name
     return { ...item, name }
   })
@@ -32,7 +42,7 @@ function selection({ current, custom }) {
   if (!theme && !builtins.includes(current)) throw new Error('已保存的主题不存在')
   const args = theme ? ['--theme-json', JSON.stringify(theme)]
     : current === 'native' ? [] : ['--theme', current]
-  return { name: current, args, diagrams: new Map() }
+  return { name: current, args, key: JSON.stringify(args) }
 }
 
 function errorText(error) {
@@ -40,13 +50,14 @@ function errorText(error) {
 }
 
 async function limited(task) {
-  while (running >= maxRenders) await new Promise(resolve => waiting.push(resolve))
-  running++
+  if (running >= maxRenders) await new Promise(resolve => waiting.push(resolve))
+  else running++
   try {
     return await task()
   } finally {
-    running--
-    waiting.shift()?.()
+    // 直接把名额交给队首，防止新请求抢先占用。
+    if (waiting.length) waiting.shift()()
+    else running--
   }
 }
 
@@ -58,9 +69,11 @@ async function rendererPath($) {
     : `${$.plugin.root}/bin/pele-render`
 }
 
-async function runRenderer($, args, source) {
+async function runRenderer($, args, source, needed) {
+  const path = await rendererPath($)
+  if (needed && !needed()) return
   const result = await $.process.run(
-    [await rendererPath($), ...args],
+    [path, ...args],
     { stdin: source, timeoutMs: 10000 },
   )
   if (result.exitCode !== 0) {
@@ -121,39 +134,75 @@ async function themeCommand($, args) {
   if (!isSet) throw new Error('其他会话已更新主题，请查看 /pele 后重试')
   // 同名 JSON 重新导入时也要比较配色。移除其他主题不影响本窗口。
   const affectsSession = !remove || active.name === remove[1]
-  if (affectsSession && JSON.stringify(active.args) !== JSON.stringify(selected.args)) {
+  if (affectsSession && active.key !== selected.key) {
     active = selected
     $.ui.invalidate('ui.render')
   }
   return remove ? `已移除 ${remove[1]}，本会话 · ${active.name}` : `Pele · ${current}`
 }
 
-function remember(theme, source, $) {
-  const cache = theme.diagrams
-  const pending = limited(() => runRenderer($, theme.args, source))
-  if (cache.size >= 8) cache.delete(cache.keys().next().value)
-  cache.set(source, pending)
-  // 运行环境的失败可以重试，不留在缓存中。
-  pending.catch(error => {
-    if (!error.isDiagramError && cache.get(source) === pending) cache.delete(source)
+function forget(key) {
+  const entry = session.completed.get(key)
+  session.bytes -= entry.bytes
+  session.completed.delete(key)
+}
+
+function remember(key, entry) {
+  const png = entry.diagram?.png ?? ''
+  entry.bytes = png.length * 3 / 4 - (png.endsWith('==') ? 2 : png.endsWith('=') ? 1 : 0)
+  if (entry.bytes > 2 * 1024 * 1024) throw new Error('PNG 超出 Claude Code 的 2 MiB 限制')
+  while (session.completed.size >= maxEntries || session.bytes + entry.bytes > maxBytes) {
+    forget(session.completed.keys().next().value)
+  }
+  session.completed.set(key, entry)
+  session.bytes += entry.bytes
+  return entry
+}
+
+function request($, theme, source, key) {
+  const pending = session.pending
+  const job = { theme: theme.key }
+  pending.set(key, job)
+  const needed = () => session.pending === pending && pending.get(key) === job && active.key === theme.key
+  job.promise = limited(async () => {
+    try {
+      if (!needed()) return
+      const diagram = await runRenderer($, theme.args, source, needed)
+      if (needed()) return remember(key, { theme, source, diagram })
+    } catch (error) {
+      if (!needed()) return
+      if (!error.isDiagramError) throw error
+      return remember(key, { theme, source, error })
+    } finally {
+      if (pending.get(key) === job) pending.delete(key)
+    }
   })
-  return pending
+  return job
 }
 
 async function renderDiagram($, source) {
-  // 缓存进行中的请求，同一主题下同一张图只渲染一次。切换主题时替换整个缓存，
-  // 旧请求晚到时只使用当前主题的结果。
-  for (;;) {
+  const current = session
+  while (current === session) {
     const theme = active
     if (theme.error) throw new Error(theme.error)
-    const pending = theme.diagrams.get(source) ?? remember(theme, source, $)
-    try {
-      const diagram = await pending
-      if (theme === active) return diagram
-    } catch (error) {
-      if (theme === active) throw error
+    const key = `${theme.key}\n${source}`
+    let entry = session.completed.get(key)
+    if (entry) {
+      session.completed.delete(key)
+      session.completed.set(key, entry)
+    } else {
+      const job = session.pending.get(key) ?? request($, theme, source, key)
+      try {
+        entry = await job.promise
+      } catch (error) {
+        if (theme === active) throw error
+      }
     }
+    if (!entry || theme !== active || current !== session) continue
+    if (entry.error) throw entry.error
+    return entry.diagram
   }
+  throw new Error('原会话已结束')
 }
 
 function imageSize(width, height, viewport) {
@@ -172,6 +221,7 @@ export function register(on, options) {
 
   on('session.start', async ($, e, next) => {
     if (e.surface === 'terminal') {
+      session = newSession()
       try {
         active = selection(settings(await $.store.get(storeKey)))
       } catch (error) {
@@ -182,6 +232,12 @@ export function register(on, options) {
         argumentHint: '[名称 | load 路径.json | remove 名称 | source on|off]',
       })
     }
+    return next(e)
+  })
+
+  on('session.end', ($, e, next) => {
+    // /clear 和窗口内恢复其他会话不会再次触发 session.start。
+    session = newSession()
     return next(e)
   })
 

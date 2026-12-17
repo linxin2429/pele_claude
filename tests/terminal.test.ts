@@ -151,7 +151,7 @@ test('恢复旧 light、切换暖白和原生，同一配色的别名不引发�
     expect(await url()).toBe('file:///tmp/native/diagram.svg')
   }
   expect(saved).toEqual({ current: 'native', custom: [] })
-  expect(calls).toEqual([[], ['--theme', 'flexoki-light'], []])
+  expect(calls).toEqual([[], ['--theme', 'flexoki-light']])
   await ui.unmount()
 })
 
@@ -185,6 +185,58 @@ test('旧自定义主题同名时保留选中项和颜色，列出主题不改�
     { ...custom[0], name: 'native-custom-2' }, custom[1], { ...custom[2], name: 'flexoki-light-custom' },
   ] })
   await ui.unmount()
+})
+
+test('迁移与 source 冲突的旧快照，保留颜色、重名后缀和版本检查', async ($, on) => {
+  const custom = ['source', 'source-custom', 'view', 'save', 'history', 'cache', 'auto'].map((name, i) =>
+    ({ name, base: 'github', colors: { '--pele-bg': i ? '#eeeeee' : '#123456' } }))
+  const migrated = { ...custom[0], name: 'source-custom-2' }
+  let saved: unknown = { current: 'source', custom }
+  let version = 7
+  let writes = 0
+  const seen: unknown[] = []
+  on('session.start', () => ({ cwd: '/work' }))
+  on('command.register', () => ({ value: undefined }))
+  on('store.get', (_, e) => ({ value: saved, ...(e.isVersioned ? { version } : {}) }))
+  on('store.set', (_, e) => {
+    expect(e.ifVersion).toBe(version)
+    if (++writes === 1) return { value: { isSet: false, version: ++version } }
+    saved = e.value
+    return { value: { isSet: true, version: ++version } }
+  })
+  on('config.list', () => ({ value: [{
+    key: 'pele-mermaid@skills-dir.showSource', value: true,
+    provider: { plugin: 'pele-mermaid', tier: 'user' },
+  }] }))
+  on('process.run', (_, e) => {
+    if (e.argv[1] === '--load-theme') {
+      return { value: { ...complete, exitCode: 0, stderr: '', stdout: JSON.stringify(migrated) } }
+    }
+    if (e.argv.length === 1) return diagram('native')
+    const theme = JSON.parse(e.argv[2])
+    seen.push(theme)
+    return diagram(theme.name)
+  })
+  const start = () => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const run = (args: string) => $.command.run({ command: 'pele', args })
+  await start()
+  expect((await run('list')).text).toMatch(/本会话 · source-custom-2\n新会话 · source-custom-2/)
+  expect((await run('source')).text).toBe('源码显示 · on')
+  const ui = await $.ui.mount(block)
+  expect(seen).toEqual([migrated])
+  await ui.unmount()
+  expect(writes).toBe(0)
+  expect((await run(migrated.name)).text).toMatch(/其他会话/)
+  expect(saved).toEqual({ current: 'source', custom })
+  expect((await run(migrated.name)).text).toBe('Pele · source-custom-2')
+  expect(saved).toEqual({ current: migrated.name, custom: [migrated, ...custom.slice(1)] })
+  await start()
+  expect((await run('')).text).toMatch(/本会话 · source-custom-2/)
+  expect((await run('remove source-custom-2')).text).toMatch(/已移除.*native/)
+  expect((await run('load renamed.json')).text).toBe('Pele · source-custom-2')
+  for (const { name } of custom.slice(2)) {
+    expect((await run(name)).text).toBe(`Pele · ${name}`)
+  }
 })
 
 test('导入失败、存储拒绝或版本冲突时保留原主题并允许重试', async ($, on) => {
@@ -320,29 +372,121 @@ test('同一张图同时绘制只启动一个渲染进程', async ($, on) => {
   expect(calls).toBe(1)
 })
 
-test('最多同时运行 4 个渲染进程，其余排队', async ($, on) => {
+test('九图排队期间再次请求首图只运行九次，最多同时运行四个进程', async ($, on) => {
   let running = 0
   let peak = 0
+  let calls = 0
+  let ready!: () => void
+  const started = new Promise<void>(resolve => { ready = resolve })
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   on('process.run', async (_, e) => {
+    calls++
     running++
     peak = Math.max(peak, running)
+    if (running === 4) ready()
     await gate
     running--
     return diagram(e.init?.stdin?.split(' ').pop() ?? '')
   })
-  const sources = Array.from({ length: 6 }, (_, i) => `flowchart LR\n A --> n${i}`)
+  const sources = Array.from({ length: 9 }, (_, i) => `flowchart LR\n A --> n${i}`)
   const mounts = sources.map(source => $.ui.mount({ ...block, props: { ...block.props, source } }))
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await started
+  mounts.push($.ui.mount({ ...block, viewport: { columns: 120, rows: 40 },
+    props: { ...block.props, source: sources[0] } }))
   expect(running).toBe(4)
   release()
   const drawn = await Promise.all(mounts)
   for (const [i, ui] of drawn.entries()) {
-    expect((await ui.find({ type: 'Link' }))?.props.href).toBe(`file:///tmp/n${i}/diagram.svg`)
+    expect((await ui.find({ type: 'Link' }))?.props.href).toBe(`file:///tmp/n${i % 9}/diagram.svg`)
     await ui.unmount()
   }
   expect(peak).toBe(4)
+  expect(calls).toBe(9)
+})
+
+test('九图顺序重排无新增调用，32 项按最近使用顺序跨主题淘汰', async ($, on) => {
+  const calls: string[] = []
+  on('process.run', (_, e) => {
+    const name = e.init?.stdin?.split(' ').pop() ?? ''
+    calls.push(`${e.argv[2] ?? 'native'}-${name}`)
+    return diagram(name)
+  })
+  on('store.get', () => ({ value: undefined, version: 0 }))
+  on('store.set', () => ({ value: { isSet: true, version: 1 } }))
+  const draw = async (index: number, columns = 80) => {
+    const source = `flowchart LR\n A --> n${index}`
+    const ui = await $.ui.mount({ ...block, viewport: { columns, rows: 40 }, props: { ...block.props, source } })
+    expect((await ui.find({ type: 'Link' }))?.props.href).toBe(`file:///tmp/n${index}/diagram.svg`)
+    await ui.unmount()
+  }
+  for (const columns of [80, 120]) {
+    for (let i = 0; i < 9; i++) await draw(i, columns)
+    expect(calls).toHaveLength(9)
+  }
+  for (let i = 9; i < 32; i++) await draw(i)
+  await draw(0)
+  expect(calls).toHaveLength(32)
+  await $.command.run({ command: 'pele', args: 'nord' })
+  await draw(0)
+  await $.command.run({ command: 'pele', args: 'native' })
+  await draw(0)
+  await draw(1)
+  expect(calls.slice(32)).toEqual(['nord-n0', 'native-n1'])
+})
+
+test('按 PNG 解码后的 16 MiB 限制淘汰，命中续期', async ($, on) => {
+  const calls: string[] = []
+  // 2 MiB 恰有一个 Base64 填充字符，八份正好占满。
+  const large = png.slice(0, -1).padEnd(2796203, 'A') + '='
+  on('process.run', (_, e) => {
+    const name = e.init?.stdin?.split(' ').pop() ?? ''
+    calls.push(name)
+    return diagram(name, { png: name === 'n8' ? png : large })
+  })
+  for (const i of [0, 1, 2, 3, 4, 5, 6, 7, 0, 8, 0, 1]) {
+    const source = `flowchart LR\n A --> n${i}`
+    const ui = await $.ui.mount({ ...block, props: { ...block.props, source } })
+    expect((await ui.find({ type: 'Link' }))?.props.href).toBe(`file:///tmp/n${i}/diagram.svg`)
+    await ui.unmount()
+  }
+  expect(calls).toEqual(['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n1'])
+})
+
+test('切换时跳过排队中的旧主题，晚到的图使用新主题', async ($, on) => {
+  let ready!: () => void
+  const started = new Promise<void>(resolve => { ready = resolve })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const old: string[] = []
+  const fresh: string[] = []
+  on('store.get', () => ({ value: undefined, version: 0 }))
+  on('store.set', () => ({ value: { isSet: true, version: 1 } }))
+  on('process.run', async (_, e) => {
+    const source = e.init?.stdin ?? ''
+    if (!e.argv[1]) {
+      old.push(source)
+      if (old.length === 4) ready()
+      await gate
+      return diagram('old')
+    }
+    fresh.push(source)
+    return diagram('nord')
+  })
+  const sources = Array.from({ length: 9 }, (_, i) => `flowchart LR\n A --> n${i}`)
+  const mounts = sources.map(source => $.ui.mount({ ...block, props: { ...block.props, source } }))
+  await started
+  try {
+    expect((await $.command.run({ command: 'pele', args: 'nord' })).text).toBe('Pele · nord')
+  } finally {
+    release()
+  }
+  for (const ui of await Promise.all(mounts)) {
+    expect((await ui.find({ type: 'Link' }))?.props.href).toBe('file:///tmp/nord/diagram.svg')
+    await ui.unmount()
+  }
+  expect(old).toHaveLength(4)
+  expect(fresh.sort()).toEqual(sources)
 })
 
 test('缺字时在图上方显示提示', async ($, on) => {

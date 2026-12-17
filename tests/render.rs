@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use resvg::tiny_skia::Pixmap;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 fn invoke(dir: &Path, source: &str, output: Stdio) -> Output {
@@ -63,6 +64,20 @@ fn file_path(url: &Value) -> PathBuf {
         .unwrap()
         .to_file_path()
         .unwrap()
+}
+
+fn cache_name(data: &[u8], ext: &str) -> String {
+    format!("{:.32}.{ext}", format!("{:x}", Sha256::digest(data)))
+}
+
+fn rendered(dir: &Path, source: &str) -> Value {
+    let out = invoke(dir, source, Stdio::piped());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
 }
 
 fn draw(source: &str) -> (Value, String) {
@@ -265,6 +280,43 @@ fn rejects_bad_themes_before_rendering_or_persisting() {
 }
 
 #[test]
+fn only_standalone_commands_and_builtin_names_are_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "list",
+        "load",
+        "remove",
+        "source",
+        "light",
+        "source-custom-2",
+        "view",
+        "save",
+        "history",
+        "cache",
+        "auto",
+    ] {
+        let value = serde_json::json!({"name": name, "base": "native", "colors": {}});
+        fs::write(dir.path().join("theme.json"), value.to_string()).unwrap();
+        let out = invoke_with(
+            dir.path(),
+            "",
+            Stdio::piped(),
+            &["--load-theme", "theme.json"],
+        );
+        if matches!(name, "list" | "load" | "remove" | "source" | "light") {
+            assert_eq!(out.status.code(), Some(1), "{name}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("冲突"));
+        } else {
+            assert!(out.status.success(), "{name}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["name"],
+                name
+            );
+        }
+    }
+}
+
+#[test]
 fn renders_chinese_flowchart_offline() {
     let (data, svg) =
         draw("flowchart LR\n A[用户] --> B[本地 SVG]\n click A \"https://example.com\"");
@@ -327,6 +379,133 @@ fn failed_delivery_removes_only_new_files() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn failed_writer_keeps_files_already_delivered_to_another_process() {
+    use std::io::{Read, pipe};
+    use std::os::fd::AsRawFd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = "flowchart LR\n A[用户提交] --> B[处理订单] --> C[结束请求]";
+    let (mut reader, writer) = pipe().unwrap();
+    // SAFETY: writer 的描述符有效，F_SETPIPE_SZ 只调整这根测试管道。
+    let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+    assert!(size >= 4096);
+    let mut first = Command::new(env!("CARGO_BIN_EXE_pele-render"))
+        .env("TMPDIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    first
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    // 收到 JSON 首字节时，两个文件都已发布，余下输出仍堵在管道里。
+    reader.read_exact(&mut [0]).unwrap();
+    let second = rendered(dir.path(), source);
+    assert!(second["png"].as_str().unwrap().len() > size as usize);
+    let svg = file_path(&second["url"]);
+    let png = file_path(&second["pngUrl"]);
+    let original = fs::read(&svg).unwrap();
+    assert!(first.try_wait().unwrap().is_none());
+    drop(reader);
+    let failed = first.wait_with_output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(fs::read(svg).unwrap(), original);
+    assert_eq!(
+        fs::read(png).unwrap(),
+        STANDARD.decode(second["png"].as_str().unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn conflicting_png_preserves_bytes_and_rolls_back_only_new_svg() {
+    let dir = tempfile::Builder::new().prefix("图 表-").tempdir().unwrap();
+    let source = "graph LR\n A-->B";
+    let result = rendered(dir.path(), source);
+    let svg = file_path(&result["url"]);
+    let png = file_path(&result["pngUrl"]);
+    let original = fs::read(&svg).unwrap();
+    let bytes = fs::read(&png).unwrap();
+    let mut tampered = bytes.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    fs::write(&png, &tampered).unwrap();
+    for exists in [true, false] {
+        if !exists {
+            fs::remove_file(&svg).unwrap();
+        }
+        let failed = invoke(dir.path(), source, Stdio::piped());
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(failed.stdout.is_empty());
+        let reason = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            reason.contains("内容") && reason.contains(".png"),
+            "{reason}"
+        );
+        assert_eq!(fs::read(&png).unwrap(), tampered);
+        assert_eq!(svg.exists(), exists, "{reason}");
+        if exists {
+            assert_eq!(fs::read(&svg).unwrap(), original);
+        }
+    }
+    fs::remove_file(&png).unwrap();
+    fs::create_dir(&png).unwrap();
+    let failed = invoke(dir.path(), source, Stdio::piped());
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(output_dir(dir.path()).read_dir().unwrap().count(), 1);
+    fs::remove_dir(&png).unwrap();
+    let retried = rendered(dir.path(), source);
+    assert_eq!(fs::read(file_path(&retried["url"])).unwrap(), original);
+    assert_eq!(fs::read(file_path(&retried["pngUrl"])).unwrap(), bytes);
+}
+
+#[test]
+#[cfg(unix)]
+fn rejects_symlink_even_when_it_points_to_matching_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "graph LR\n A-->B";
+    let result = rendered(dir.path(), source);
+    let svg = file_path(&result["url"]);
+    let other = dir.path().join("original");
+    fs::rename(&svg, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &svg).unwrap();
+    let out = invoke(dir.path(), source, Stdio::piped());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(svg.is_symlink() && other.is_file());
+}
+
+#[test]
+#[cfg(windows)]
+fn busy_windows_file_is_preserved_and_can_be_retried() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::Builder::new()
+        .prefix("中文 目录")
+        .tempdir()
+        .unwrap();
+    let source = "graph LR\n A-->B";
+    let first = rendered(dir.path(), source);
+    let path = file_path(&first["pngUrl"]);
+    let busy = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let failed = invoke(dir.path(), source, Stdio::piped());
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    drop(busy);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        STANDARD.decode(first["png"].as_str().unwrap()).unwrap()
+    );
+    assert_eq!(rendered(dir.path(), source)["pngUrl"], first["pngUrl"]);
+}
+
+#[test]
 fn same_diagram_reuses_files_and_old_files_are_pruned() {
     let dir = tempfile::tempdir().unwrap();
     let pele = output_dir(dir.path());
@@ -338,23 +517,57 @@ fn same_diagram_reuses_files_and_old_files_are_pruned() {
     }
     let old = SystemTime::now() - Duration::from_secs(3600);
     let recent = SystemTime::now() - Duration::from_secs(5);
+    // 无关文件和内容与文件名不一致的文件不参与额度或清理。
+    for name in [
+        "old.svg",
+        "00000000000000000000000000000000.png",
+        ".tmp-partial",
+    ] {
+        let file = File::create(pele.join(name)).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    let mut paths = Vec::new();
     for i in 0..140 {
-        let file = File::create(pele.join(format!("old-{i}.svg"))).unwrap();
+        let data = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart"><text>{i}</text></svg>"#
+        );
+        let path = pele.join(cache_name(data.as_bytes(), "svg"));
+        let mut file = File::create(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        file.write_all(data.as_bytes()).unwrap();
+        paths.push(path);
         // 前 5 个文件较新，未满 60 秒，不能被清理。
         file.set_modified(if i < 5 { recent } else { old }).unwrap();
     }
     let run = || {
         let out = invoke(dir.path(), "graph LR\n A-->B", Stdio::piped());
         assert!(out.status.success());
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let (first, second) = (run(), run());
     assert_eq!(first["url"], second["url"]);
     assert_eq!(first["pngUrl"], second["pngUrl"]);
     assert!(file_path(&first["url"]).exists() && file_path(&first["pngUrl"]).exists());
-    assert_eq!(pele.read_dir().unwrap().count(), 128);
-    for i in 0..5 {
-        assert!(pele.join(format!("old-{i}.svg")).exists());
+    assert_eq!(pele.read_dir().unwrap().count(), 128 + 3);
+    for path in &paths[..5] {
+        assert!(path.exists());
+    }
+    for name in [
+        "old.svg",
+        "00000000000000000000000000000000.png",
+        ".tmp-partial",
+    ] {
+        assert!(pele.join(name).exists());
     }
 }
 
