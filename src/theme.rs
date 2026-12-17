@@ -62,7 +62,8 @@ fn parse(data: &str, presets: &BTreeMap<String, Colors>) -> Result<CustomTheme> 
         "主题名限 1 到 32 位小写字母、数字和短横线，以字母开头"
     );
     ensure!(
-        !presets.contains_key(name) && !matches!(name.as_str(), "list" | "load" | "remove"),
+        !presets.contains_key(name)
+            && !matches!(name.as_str(), "list" | "load" | "remove" | "source"),
         "主题名与内置主题或命令冲突"
     );
     ensure!(presets.contains_key(&theme.base), "未知基础主题");

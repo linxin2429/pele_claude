@@ -10,29 +10,32 @@ const block = {
 
 const complete = { isStdoutTruncated: false, isStderrTruncated: false }
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMBAATXAp0AAAAASUVORK5CYII='
-const diagram = (name: string) => ({
+const diagram = (name: string, extra: object = {}) => ({
   value: { ...complete, exitCode: 0, stderr: '', stdout: JSON.stringify({
     png, type: 'flowchart', width: 640, height: 320, url: `file:///tmp/${name}/diagram.svg`,
+    pngUrl: `file:///tmp/${name}/diagram.png`, warning: null, ...extra,
   }) },
 })
+const failure = (exitCode: number, stderr: string) =>
+  ({ value: { ...complete, exitCode, stderr, stdout: '' } })
 
 test('只把闭合的 Mermaid 源码传给渲染器，重排时复用结果', async ($, on) => {
   const calls: string[] = []
-  const url = 'file:///tmp/pele-test/diagram.svg'
   on('process.run', (_, e) => {
     expect(e.argv.length).toBe(1)
     expect(e.argv[0]).toMatch(/\/bin\/pele-render$/)
     if (e.init?.stdin === undefined) throw new Error('缺少 Mermaid 源码')
     calls.push(e.init.stdin)
-    const stdout = JSON.stringify({ png, type: 'flowchart', width: 640, height: 320, url })
-    return { value: { ...complete, exitCode: 0, stdout, stderr: '' } }
+    return diagram('pele-test')
   })
   for (const columns of [80, 40]) {
     const ui = await $.ui.mount({ ...block, viewport: { columns, rows: 30 } })
     const picture = await ui.find({ type: 'Image' })
     expect(picture?.props.columns).toBe(columns - 6)
     expect(picture?.props.source).toEqual({ png })
-    expect((await ui.find({ type: 'Link' }))?.props.href).toBe(url)
+    const links = (await ui.findAll({ type: 'Link' })).map(link => link.props.href)
+    expect(links).toEqual(['file:///tmp/pele-test/diagram.svg', 'file:///tmp/pele-test/diagram.png'])
+    expect(await ui.find({ type: 'Text', text: /Pele ·/ })).toBeUndefined()
     // 默认同时保留 Claude Code 原样绘制的 Mermaid 代码块。
     expect(await ui.keepsBeneath()).toBe(true)
     await ui.unmount()
@@ -265,4 +268,97 @@ test('失败时保留源码和原始错误', async ($, on) => {
   expect(await ui.keepsBeneath()).toBe(true)
   expect(await ui.find({ type: 'Image' })).toBeUndefined()
   await ui.unmount()
+})
+
+test('图本身的失败在本会话缓存，运行环境的失败允许重试', async ($, on) => {
+  const calls: Record<string, number> = {}
+  on('process.run', (_, e) => {
+    const source = e.init?.stdin ?? ''
+    calls[source] = (calls[source] ?? 0) + 1
+    return source.includes('[') ? failure(2, 'Parse error on line 2') : failure(1, 'timed out')
+  })
+  for (const source of ['flowchart TD\n A[', 'flowchart TD\n A']) {
+    for (let i = 0; i < 2; i++) {
+      const ui = await $.ui.mount({ ...block, props: { ...block.props, source } })
+      expect(await ui.find({ type: 'Text', text: /Pele 渲染失败/ })).toBeDefined()
+      await ui.unmount()
+    }
+  }
+  expect(calls).toEqual({ 'flowchart TD\n A[': 1, 'flowchart TD\n A': 2 })
+})
+
+test('同一张图同时绘制只启动一个渲染进程', async ($, on) => {
+  let calls = 0
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  on('process.run', async () => {
+    calls++
+    await pending
+    return diagram('shared')
+  })
+  const first = $.ui.mount(block)
+  const second = $.ui.mount({ ...block, viewport: { columns: 60, rows: 30 } })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  finish()
+  for (const ui of await Promise.all([first, second])) {
+    expect((await ui.find({ type: 'Link' }))?.props.href).toBe('file:///tmp/shared/diagram.svg')
+    await ui.unmount()
+  }
+  expect(calls).toBe(1)
+})
+
+test('最多同时运行 4 个渲染进程，其余排队', async ($, on) => {
+  let running = 0
+  let peak = 0
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  on('process.run', async (_, e) => {
+    running++
+    peak = Math.max(peak, running)
+    await gate
+    running--
+    return diagram(e.init?.stdin?.split(' ').pop() ?? '')
+  })
+  const sources = Array.from({ length: 6 }, (_, i) => `flowchart LR\n A --> n${i}`)
+  const mounts = sources.map(source => $.ui.mount({ ...block, props: { ...block.props, source } }))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  expect(running).toBe(4)
+  release()
+  const drawn = await Promise.all(mounts)
+  for (const [i, ui] of drawn.entries()) {
+    expect((await ui.find({ type: 'Link' }))?.props.href).toBe(`file:///tmp/n${i}/diagram.svg`)
+    await ui.unmount()
+  }
+  expect(peak).toBe(4)
+})
+
+test('缺字时在图上方显示提示', async ($, on) => {
+  on('process.run', () => diagram('light', { warning: '系统字体缺少「\u0378」等字符' }))
+  const ui = await $.ui.mount(block)
+  expect(await ui.find({ type: 'Text', text: /Pele · 系统字体缺少/ })).toBeDefined()
+  expect(await ui.find({ type: 'Image' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('/pele source 查看和修改 showSource 设置', async ($, on) => {
+  const rows = [
+    { key: 'other.showSource', value: true, provider: { plugin: 'other', tier: 'user' } },
+    { key: 'pele-mermaid@skills-dir.showSource', value: true,
+      provider: { plugin: 'pele-mermaid', tier: 'user' } },
+  ]
+  const writes: unknown[] = []
+  on('config.list', () => ({ value: rows }))
+  on('store.get', () => ({ value: undefined, version: 0 }))
+  on('config.set', (_, e) => {
+    writes.push([e.key, e.value])
+    return writes.length === 2 ? { deny: '由组织策略管理' } : { value: e.value }
+  })
+  const run = (args: string) => $.command.run({ command: 'pele', args })
+  expect((await run('source')).text).toBe('源码显示 · on')
+  expect((await run('source off')).text).toBe('源码显示 · off')
+  expect((await run('source on')).text).toMatch(/由组织策略管理/)
+  expect(writes).toEqual([
+    ['pele-mermaid@skills-dir.showSource', false], ['pele-mermaid@skills-dir.showSource', true],
+  ])
+  expect((await run('')).text).toMatch(/source on\|off/)
 })

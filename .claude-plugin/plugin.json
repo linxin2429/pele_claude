@@ -1,8 +1,9 @@
 {
   "name": "pele-mermaid",
-  "version": "0.4.0",
-  "description": "用 Pele 在 Claude Code 终端对话中渲染 Mermaid 图，并提供本地 SVG 链接。",
+  "version": "0.5.0",
+  "description": "用 Pele 在 Claude Code 终端对话中渲染 Mermaid 图，并提供本地 SVG 和 PNG 链接。",
   "author": { "name": "Pele Mermaid contributors" },
+  "license": "MIT",
   "userConfig": {
     "showSource": {
       "type": "boolean",

@@ -1,8 +1,9 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, SystemTime};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use resvg::tiny_skia::Pixmap;
@@ -33,6 +34,18 @@ fn invoke_with(dir: &Path, source: &str, output: Stdio, args: &[&str]) -> Output
     child.wait_with_output().unwrap()
 }
 
+fn output_dir(tmp: &Path) -> PathBuf {
+    // SAFETY: geteuid 没有前置条件。
+    tmp.join(format!("pele-{}", unsafe { libc::geteuid() }))
+}
+
+fn file_path(url: &Value) -> PathBuf {
+    Url::parse(url.as_str().unwrap())
+        .unwrap()
+        .to_file_path()
+        .unwrap()
+}
+
 fn draw(source: &str) -> (Value, String) {
     draw_with(source, &[])
 }
@@ -49,15 +62,19 @@ fn draw_with(source: &str, args: &[&str]) -> (Value, String) {
         String::from_utf8_lossy(&out.stderr)
     );
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let path = Url::parse(result["url"].as_str().unwrap())
-        .unwrap()
-        .to_file_path()
-        .unwrap();
+    let path = file_path(&result["url"]);
+    let png = file_path(&result["pngUrl"]);
     let parent = path.parent().unwrap();
-    assert_eq!(parent.parent(), Some(dir.path()));
-    for entry in [&path as &Path, parent] {
+    assert_eq!(parent, output_dir(dir.path()));
+    assert_eq!(png.parent(), Some(parent));
+    assert_eq!(path.file_stem(), png.file_stem());
+    for entry in [&path as &Path, &png, parent] {
         assert_eq!(entry.metadata().unwrap().permissions().mode() & 0o077, 0);
     }
+    assert_eq!(
+        fs::read(png).unwrap(),
+        STANDARD.decode(result["png"].as_str().unwrap()).unwrap()
+    );
     (result, fs::read_to_string(path).unwrap())
 }
 
@@ -198,6 +215,7 @@ fn rejects_bad_themes_before_rendering_or_persisting() {
         ("{", "JSON"),
         (r#"{"name":"github","base":"light","colors":{}}"#, "冲突"),
         (r#"{"name":"native","base":"light","colors":{}}"#, "冲突"),
+        (r#"{"name":"source","base":"light","colors":{}}"#, "冲突"),
         (
             r#"{"name":"flexoki-light","base":"native","colors":{}}"#,
             "冲突",
@@ -259,7 +277,8 @@ fn rejects_invalid_and_oversized_diagrams_without_files() {
         (format!("flowchart LR\n{}", "A".repeat(20000)), "limit"),
     ] {
         let out = invoke(dir.path(), &input, Stdio::piped());
-        assert_eq!(out.status.code(), Some(1));
+        // 退出码 2 表示失败由图本身决定，钩子可以缓存。
+        assert_eq!(out.status.code(), Some(2));
         assert!(out.stdout.is_empty());
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(stderr.contains(error), "{stderr}");
@@ -269,11 +288,63 @@ fn rejects_invalid_and_oversized_diagrams_without_files() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn failed_delivery_removes_temporary_svg() {
+fn failed_delivery_removes_written_files() {
     let dir = tempfile::tempdir().unwrap();
-    let full = fs::File::create("/dev/full").unwrap();
+    let full = File::create("/dev/full").unwrap();
     let out = invoke(dir.path(), "graph LR\n A-->B", full.into());
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("os error 28"));
-    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    assert_eq!(output_dir(dir.path()).read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn same_diagram_reuses_files_and_old_files_are_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let pele = output_dir(dir.path());
+    fs::create_dir(&pele).unwrap();
+    fs::set_permissions(&pele, fs::Permissions::from_mode(0o700)).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    let recent = SystemTime::now() - Duration::from_secs(5);
+    for i in 0..140 {
+        let file = File::create(pele.join(format!("old-{i}.svg"))).unwrap();
+        // 前 5 个文件较新，未满 60 秒，不能被清理。
+        file.set_modified(if i < 5 { recent } else { old }).unwrap();
+    }
+    let run = || {
+        let out = invoke(dir.path(), "graph LR\n A-->B", Stdio::piped());
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let (first, second) = (run(), run());
+    assert_eq!(first["url"], second["url"]);
+    assert_eq!(first["pngUrl"], second["pngUrl"]);
+    assert!(file_path(&first["url"]).exists() && file_path(&first["pngUrl"]).exists());
+    assert_eq!(pele.read_dir().unwrap().count(), 128);
+    for i in 0..5 {
+        assert!(pele.join(format!("old-{i}.svg")).exists());
+    }
+}
+
+#[test]
+fn refuses_shared_output_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let pele = output_dir(dir.path());
+    fs::create_dir(&pele).unwrap();
+    fs::set_permissions(&pele, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = invoke(dir.path(), "graph LR\n A-->B", Stdio::piped());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("独占"));
+    assert_eq!(pele.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn warns_about_characters_without_fonts() {
+    // U+0378 是未分配码位，任何字体都不应包含。
+    let (data, _) = draw("flowchart LR\n A[缺字 \u{0378}] --> B");
+    let warning = data["warning"].as_str().unwrap();
+    assert!(warning.contains('\u{0378}'), "{warning}");
+    let (data, _) = draw("flowchart LR\n A[用户] --> B[本地 SVG]");
+    assert!(data["warning"].is_null(), "{}", data["warning"]);
 }

@@ -2,8 +2,12 @@ const darkThemes = ['github', 'gruvbox', 'tokyo', 'nord', 'flexoki']
 const builtins = ['native', 'flexoki-light', ...darkThemes]
 const initial = { current: 'light', custom: [] }
 const storeKey = 'themes'
+// 同时运行的渲染进程上限。单图峰值约 57 MiB，多图同时出现时排队。
+const maxRenders = 4
 let active = selection(initial)
 let changing = false
+let running = 0
+const waiting = []
 
 // 旧版允许自定义主题使用新内置名。保留它的配色和选中状态，不覆盖已有快照。
 function settings({ current, custom } = initial) {
@@ -35,16 +39,40 @@ function errorText(error) {
   return String(error.message ?? error).replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').slice(0, 600)
 }
 
+async function limited(task) {
+  while (running >= maxRenders) await new Promise(resolve => waiting.push(resolve))
+  running++
+  try {
+    return await task()
+  } finally {
+    running--
+    waiting.shift()?.()
+  }
+}
+
 async function runRenderer($, args, source) {
   const result = await $.process.run(
     [`${$.plugin.root}/bin/pele-render`, ...args],
     { stdin: source, timeoutMs: 10000 },
   )
   if (result.exitCode !== 0) {
-    throw new Error(result.stderr.trim() || `pele-render 退出码 ${result.exitCode}`)
+    const error = new Error(result.stderr.trim() || `pele-render 退出码 ${result.exitCode}`)
+    // 退出码 2 表示失败由图本身决定，同一主题下重试结果相同。
+    error.isDiagramError = result.exitCode === 2
+    throw error
   }
   if (result.isStdoutTruncated) throw new Error('渲染结果超出 Claude Code 进程输出限制')
   return JSON.parse(result.stdout)
+}
+
+async function sourceCommand($, value) {
+  const row = (await $.config.list())
+    .find(item => item.provider.plugin === $.plugin.name && item.key.endsWith('.showSource'))
+  if (!row) throw new Error('找不到 showSource 设置')
+  if (!value) return `源码显示 · ${row.value ? 'on' : 'off'}`
+  const { deny } = await $.config.set({ key: row.key, value: value === 'on' })
+  if (deny) throw new Error(deny)
+  return `源码显示 · ${value}`
 }
 
 async function themeCommand($, args) {
@@ -58,6 +86,7 @@ async function themeCommand($, args) {
       `深色 · ${darkThemes.join('  ')}`,
       ...(custom.length ? [`自定义 · ${custom.map(item => item.name).join('  ')}`] : []),
       '/pele <名称> 切换  ·  /pele load <路径.json> 导入并使用  ·  /pele remove <名称> 移除',
+      '/pele source on|off 显示或隐藏图上方的 Mermaid 源码',
     ].join('\n')
   }
 
@@ -91,19 +120,28 @@ async function themeCommand($, args) {
   return remove ? `已移除 ${remove[1]}，本会话 · ${active.name}` : `Pele · ${current}`
 }
 
+function remember(theme, source, $) {
+  const cache = theme.diagrams
+  const pending = limited(() => runRenderer($, theme.args, source))
+  if (cache.size >= 8) cache.delete(cache.keys().next().value)
+  cache.set(source, pending)
+  // 运行环境的失败可以重试，不留在缓存中。
+  pending.catch(error => {
+    if (!error.isDiagramError && cache.get(source) === pending) cache.delete(source)
+  })
+  return pending
+}
+
 async function renderDiagram($, source) {
-  // 切换时替换整个缓存。旧请求晚到时只使用当前主题的结果。
+  // 缓存进行中的请求，同一主题下同一张图只渲染一次。切换主题时替换整个缓存，
+  // 旧请求晚到时只使用当前主题的结果。
   for (;;) {
     const theme = active
     if (theme.error) throw new Error(theme.error)
-    const cache = theme.diagrams
-    if (cache.has(source)) return cache.get(source)
+    const pending = theme.diagrams.get(source) ?? remember(theme, source, $)
     try {
-      const diagram = await runRenderer($, theme.args, source)
-      if (theme !== active) continue
-      if (cache.size >= 8) cache.delete(cache.keys().next().value)
-      cache.set(source, diagram)
-      return diagram
+      const diagram = await pending
+      if (theme === active) return diagram
     } catch (error) {
       if (theme === active) throw error
     }
@@ -113,7 +151,7 @@ async function renderDiagram($, source) {
 function imageSize(width, height, viewport) {
   // 以 8 × 16 像素的字符格估算尺寸，为消息缩进和链接留出空间。
   const maxCols = Math.max(1, Math.min(255, (viewport?.columns ?? 80) - 6))
-  const maxRows = Math.max(1, Math.min(255, (viewport?.rows ?? 30) - 5))
+  const maxRows = Math.max(1, Math.min(255, (viewport?.rows ?? 30) - 6))
   const scale = Math.min(1, maxCols * 8 / width, maxRows * 16 / height)
   return {
     columns: Math.max(1, Math.round(width * scale / 8)),
@@ -123,6 +161,7 @@ function imageSize(width, height, viewport) {
 
 export function register(on, options) {
   const { showSource } = options
+
   on('session.start', async ($, e, next) => {
     if (e.surface === 'terminal') {
       try {
@@ -131,8 +170,8 @@ export function register(on, options) {
         active = { error: errorText(error) }
       }
       await $.command.register({
-        name: 'pele', description: '查看、切换或导入 Mermaid 图表主题',
-        argumentHint: '[名称 | load 路径.json | remove 名称]',
+        name: 'pele', description: '查看、切换或导入 Mermaid 图表主题，开关源码显示',
+        argumentHint: '[名称 | load 路径.json | remove 名称 | source on|off]',
       })
     }
     return next(e)
@@ -141,10 +180,13 @@ export function register(on, options) {
   on('command.run', { command: 'pele' }, async ($, e) => {
     if (changing) return { text: '主题操作进行中，请稍后重试', isTextDisplayOnly: true }
     changing = true
+    const args = e.args.trim()
+    const source = args.match(/^source(?:\s+(on|off))?$/)
     try {
-      return { text: await themeCommand($, e.args.trim()), isTextDisplayOnly: true }
+      const text = source ? await sourceCommand($, source[1]) : await themeCommand($, args)
+      return { text, isTextDisplayOnly: true }
     } catch (error) {
-      return { text: `Pele 主题操作失败 · ${errorText(error)}`, isTextDisplayOnly: true }
+      return { text: `Pele 操作失败 · ${errorText(error)}`, isTextDisplayOnly: true }
     } finally {
       changing = false
     }
@@ -156,18 +198,20 @@ export function register(on, options) {
 
     const { Box, Image, Link, Text } = $.ui.resolve(e)
     try {
-      const { png, width, height, type, url } = await renderDiagram($, source)
+      const { png, width, height, type, url, pngUrl, warning } = await renderDiagram($, source)
       return Box({
         flexDirection: 'column',
         children: [
           // 源码由 Claude Code 原样绘制，终端选择复制时与普通代码块一致。
           ...(showSource ? [await next(e)] : []),
+          ...(warning ? [Text({ color: 'yellow', children: [`Pele · ${warning}`] })] : []),
           Image({
             source: { png },
             alt: `Mermaid · ${type}`,
             ...imageSize(width, height, e.viewport),
           }),
           Link({ href: url }),
+          Link({ href: pngUrl }),
         ],
       })
     } catch (error) {

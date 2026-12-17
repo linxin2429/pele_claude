@@ -1,21 +1,31 @@
 # Pele Mermaid
 
-在 Claude Code 终端对话中自动显示 [Pele](https://github.com/obsidianmd/pele) 渲染的 Mermaid 图。默认先显示 Mermaid 源码，再显示渲染图。支持图片的终端直接显示图，所有终端都会显示本地 SVG 链接。
+在 Claude Code 终端对话中自动显示 [Pele](https://github.com/obsidianmd/pele) 渲染的 Mermaid 图。默认先显示 Mermaid 源码，再显示渲染图。支持图片的终端直接显示图，所有终端都会显示本地 SVG 和 PNG 链接。
 
 **`/copy` 保留原文。** 选择完整回复会复制前后文字、Markdown 围栏和 Mermaid 源码。选择单个代码块会复制其中的源码。图片和临时文件路径都不会混入复制结果。
 
-## 本地使用
+## 安装
 
 使用支持 `ui.render` 的 `CodeBlock` 事件的 Claude Code 终端版。已在 Linux x86_64、Claude Code 2.1.351 验证。请保持 [Mods](https://code.claude.com/docs/en/plugins/mods/overview) 启用。运行时无需 Node.js、npm 或 Rust 工具链。
 
-从源码安装需要 Rust 稳定版、Cargo、C 编译器、GNU Make 和 GNU coreutils。在仓库根目录执行以下命令。
+在 Claude Code 中输入下面一行，按 `y` 添加 marketplace，再选择安装范围。
+
+```
+/plugin install pele-mermaid --marketplace linxin2429/pele_claude
+```
+
+安装的是 `dist` 分支上的预编译插件，包含 Linux x86_64、Linux aarch64、macOS arm64 和 macOS x86_64 的渲染器，由 CI 在 `main` 通过全部检查后生成。不支持 Windows。
+
+### 从源码安装
+
+需要 Rust 稳定版、Cargo、C 编译器、GNU Make 和 GNU coreutils。在仓库根目录执行以下命令。
 
 ```sh
 make test
 make install
 ```
 
-新开的 Claude Code 会话会自动加载用户目录下的 `pele-mermaid@skills-dir`。用 `claude plugin list` 查看状态。默认安装路径为 `~/.claude/skills/pele-mermaid`，设置了 `CLAUDE_CONFIG_DIR` 时使用该目录下的 `skills/pele-mermaid`。安装不会覆盖已有目录。升级或卸载时，将原插件目录移出 `skills/`，升级再执行 `make install`。只想试用时，在未安装的情况下运行 `make build` 和 `claude --plugin-dir "$PWD"`。
+`make build` 把当前平台的渲染器放在 `bin/pele-render-<系统>-<架构>`，`bin/pele-render` 按 `uname -s` 和 `uname -m` 选择它。新开的 Claude Code 会话会自动加载用户目录下的 `pele-mermaid@skills-dir`。用 `claude plugin list` 查看状态。默认安装路径为 `~/.claude/skills/pele-mermaid`，设置了 `CLAUDE_CONFIG_DIR` 时使用该目录下的 `skills/pele-mermaid`。安装不会覆盖已有目录。升级或卸载时，将原插件目录移出 `skills/`，升级再执行 `make install`。只想试用时，在未安装的情况下运行 `make build` 和 `claude --plugin-dir "$PWD"`。
 
 请 Claude 用顶层 `mermaid` 代码块回答，例如输入「请用 Mermaid 画一张从提交到发布的流程图，前后各写一句说明」。下面是可以触发渲染的回复格式。
 
@@ -35,7 +45,7 @@ flowchart LR
 
 ## 源码显示
 
-`showSource` 默认开启，渲染图上方保留原样的 Mermaid 代码块，可以直接用鼠标选择复制源码。在 `/config` 中关闭「同时显示 Mermaid 源码」后只显示图和 SVG 链接，修改后插件自动重新加载。该值保存在 `settings.json` 的 `pluginConfigs` 中，所有会话共用。渲染失败时始终显示源码。
+`showSource` 默认开启，渲染图上方保留原样的 Mermaid 代码块，可以直接用鼠标选择复制源码。输入 `/pele source off` 或在 `/config` 中关闭「同时显示 Mermaid 源码」后只显示图和链接，`/pele source on` 重新开启，`/pele source` 查看当前状态。修改后插件自动重新加载。该值保存在 `settings.json` 的 `pluginConfigs` 中，所有会话共用。渲染失败时始终显示源码。
 
 ## 图表主题
 
@@ -59,7 +69,7 @@ flowchart LR
 
 ### 导入自定义主题
 
-默认安装后可直接使用 `/pele load ~/.claude/skills/pele-mermaid/palettes/ocean.json` 试用[示例文件](palettes/ocean.json)。也可以复制示例并按下列格式修改。
+从源码默认安装后可直接使用 `/pele load ~/.claude/skills/pele-mermaid/palettes/ocean.json` 试用[示例文件](palettes/ocean.json)，通过 marketplace 安装时把路径换成插件所在目录。也可以复制示例并按下列格式修改。
 
 ```json
 {
@@ -79,7 +89,7 @@ flowchart LR
 2. 导入成功后立即应用。以后用 `/pele lagoon` 切换回来。插件将配色和选择保存到 Claude Code 的本机插件存储，源文件可以移走。修改后重新导入会替换同名自定义主题。
 3. 用 `/pele remove lagoon` 移除已导入的配色，源文件保持不变。若移除了新会话的默认主题，默认值恢复为 Pele 原生。若当前窗口使用被移除的主题，它会切换到保存的默认值。
 
-文件为不超过 16 KiB 的 UTF-8 JSON。`name` 以小写英文字母开头，允许小写英文字母、数字和短横线，最长 32 个字符。内置名称和 `list`、`load`、`remove` 为保留字。`base` 选上表中的内置名称，`colors` 只填写要覆盖的变量，完整列表见[内置色板](palettes/builtins.json)。颜色使用 `#RRGGBB`，圆角 `--pele-radius` 使用 `0px` 到 `32px` 的整数值。可选的 `transparent` 默认为 `false`，开启后仅画布透明，图中标签仍可使用背景色。图中显式指定的颜色优先。主题文件只含数据，插件不执行其中的代码。
+文件为不超过 16 KiB 的 UTF-8 JSON。`name` 以小写英文字母开头，允许小写英文字母、数字和短横线，最长 32 个字符。内置名称和 `list`、`load`、`remove`、`source` 为保留字。`base` 选上表中的内置名称，`colors` 只填写要覆盖的变量，完整列表见[内置色板](palettes/builtins.json)。颜色使用 `#RRGGBB`，圆角 `--pele-radius` 使用 `0px` 到 `32px` 的整数值。可选的 `transparent` 默认为 `false`，开启后仅画布透明，图中标签仍可使用背景色。图中显式指定的颜色优先。主题文件只含数据，插件不执行其中的代码。
 
 若已导入的主题与新增内置名称重名，`/pele` 会给自定义主题加上 `-custom` 后缀，必要时再加编号。选中状态和配色保持不变。下次保存主题设置时记录新名称，原 JSON 文件不变。
 
@@ -101,15 +111,16 @@ Herdr 需要启用 `[experimental]` 下的 `kitty_graphics = true`，Claude Code
 
 ## 显示与排查
 
-- Claude Code 的 [Image 元素](https://code.claude.com/docs/en/plugins/mods/gallery#image-and-client) 支持 Kitty 0.28+、Ghostty 和 iTerm2 3.5+ 等终端。iTerm2 需要全屏模式，tmux 需要启用图片透传。终端无法显示图片时，打开或复制 `file://` 链接即可查看 SVG。通过 SSH 使用时文件位于运行 Claude Code 的主机上。
+- Claude Code 的 [Image 元素](https://code.claude.com/docs/en/plugins/mods/gallery#image-and-client) 支持 Kitty 0.28+、Ghostty 和 iTerm2 3.5+ 等终端。iTerm2 需要全屏模式，tmux 需要启用图片透传。图下方依次是 SVG 和 PNG 的 `file://` 链接。终端无法显示图片时打开链接查看；需要粘贴到聊天工具或文档时用 PNG。通过 SSH 使用时文件位于运行 Claude Code 的主机上。
 - 仅处理助手消息中已闭合的顶层 Mermaid 围栏。列表、引用、工具结果、用户输入和 `claude -p` 不触发终端渲染。Claude Code 对超过 20,000 字符的围栏直接显示源码。
-- 解析失败时，图的位置会显示错误和源码。若提示无法启动程序，检查插件内 `bin/pele-render` 是否可执行且匹配当前平台。PNG 中的中文依赖主机安装的中文字体。
+- 解析失败时，图的位置会显示错误和源码。同一会话中同一主题下的同一张错误图不再重复渲染；超时等运行环境的失败在下次绘制时重试。若提示无法启动程序或没有适用的渲染器，检查插件内 `bin/` 中是否有当前平台的 `pele-render-<系统>-<架构>`。
+- PNG 使用主机的系统字体。若某些字符没有可用字体，图上方会以黄色文字列出这些字符，PNG 中对应位置为空白。安装覆盖这些字符的字体（中文可用 Noto Sans CJK）后重新渲染即可。SVG 由打开它的程序选择字体，不受影响。
 - 插件通过 `CodeBlock` 显示图表，`/pele` 的操作结果仅在界面显示。鼠标选择终端画面或导出显示结果与 `/copy` 行为不同。要获取原始 Markdown，请用 `/copy`。
 
 ## 数据与验证
 
-每张未缓存的图通过标准输入交给独立的本机 Rust 进程，渲染后退出。不同图可并行处理，插件不限制并发数，多图同时出现时内存峰值会叠加。每个会话缓存最近生成的 8 张图，供终端重排时复用。
+每张未缓存的图通过标准输入交给独立的本机 Rust 进程，渲染后退出。最多 4 个进程并行，其余排队，单个进程的内存峰值约 57 MiB。同一张图同时出现多次时只渲染一次。每个会话缓存最近 8 张图的结果，包括由图本身导致的失败，供终端重排时复用。
 
-二进制内嵌 QuickJS 和 [Pele 1.13.0](https://www.npmjs.com/package/pele/v/1.13.0) 的原版 `dist/pele.global.js`，源码仓库中的发行文件和 MIT 许可位于 `vendor/pele/`。Pele 禁用图中链接和外部图片，生成 SVG 后由 resvg 转为 PNG。渲染无需网络。SVG 会留在系统临时目录的 `pele-*/diagram.svg`，其中包含图中文字，可在使用后删除。
+二进制内嵌 QuickJS 和 [Pele 1.13.0](https://www.npmjs.com/package/pele/v/1.13.0) 的原版 `dist/pele.global.js`，源码仓库中的发行文件和 MIT 许可位于 `vendor/pele/`。Pele 禁用图中链接和外部图片，生成 SVG 后由 resvg 转为 PNG。渲染无需网络。SVG 和 PNG 保存在系统临时目录下当前用户独占的 `pele-<uid>/` 中，按 SVG 内容的哈希命名，同一张图复用同一组文件。该目录最多保留最近 128 个文件，更早的在下次渲染时删除。文件包含图中文字，可随时删除。
 
-运行 `make test` 检查渲染器、插件挂载、清单和钩子。手动验证时，用上面的示例查看图片和链接，再执行两次 `/copy`，分别选择完整回复和单个代码块，检查围栏、缩进及前后文字。
+运行 `make test` 检查渲染器、插件挂载、清单和钩子。CI 在四个平台上运行 Rust 检查，并用 Claude Code 2.1.351 运行插件测试。手动验证时，用上面的示例查看图片和链接，再执行两次 `/copy`，分别选择完整回复和单个代码块，检查围栏、缩进及前后文字。

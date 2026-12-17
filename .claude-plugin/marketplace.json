@@ -1,0 +1,12 @@
+{
+  "name": "pele-mermaid",
+  "owner": { "name": "Pele Mermaid contributors" },
+  "description": "在 Claude Code 终端中渲染 Mermaid 图的预编译插件。",
+  "plugins": [
+    {
+      "name": "pele-mermaid",
+      "description": "用 Pele 在 Claude Code 终端对话中渲染 Mermaid 图，并提供本地 SVG 和 PNG 链接。",
+      "source": { "source": "github", "repo": "linxin2429/pele_claude", "ref": "dist" }
+    }
+  ]
+}

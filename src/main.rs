@@ -1,19 +1,55 @@
-use std::fs::{OpenOptions, Permissions};
+use std::collections::BTreeSet;
+use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use resvg::{tiny_skia, usvg};
 use rquickjs::{CatchResultExt, CaughtError, Context, Object, Runtime};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 mod theme;
 
+// 目录中最多保留的输出文件数，约 64 张图的 SVG 和 PNG。
+const KEEP_FILES: usize = 128;
+// 刚写入的文件可能属于仍在交付的其他进程，清理时跳过。
+const MIN_AGE: Duration = Duration::from_secs(60);
+
 struct Diagram {
     kind: String,
     svg: String,
+}
+
+struct Drawn {
+    kind: String,
+    svg: String,
+    width: f32,
+    height: f32,
+    png: Vec<u8>,
+    warning: Option<String>,
+}
+
+/// 区分由图本身决定的失败（退出码 2）和运行环境的失败（退出码 1）。
+struct Failure {
+    code: u8,
+    error: anyhow::Error,
+}
+
+impl Failure {
+    fn invalid(error: anyhow::Error) -> Self {
+        Self { code: 2, error }
+    }
+
+    fn other(error: anyhow::Error) -> Self {
+        Self { code: 1, error }
+    }
 }
 
 fn render(source: &str, theme: &theme::Theme) -> Result<Diagram> {
@@ -46,14 +82,81 @@ fn render(source: &str, theme: &theme::Theme) -> Result<Diagram> {
     })
 }
 
-fn rasterize(svg: &str) -> Result<(f32, f32, Vec<u8>)> {
+#[derive(Default)]
+struct Missing {
+    no_font: bool,
+    chars: BTreeSet<char>,
+}
+
+/// 记录没有可用字体的文字。usvg 找不到字体时直接跳过这些字符，PNG 中只留空白。
+struct Fonts<R> {
+    inner: R,
+    missing: Mutex<Missing>,
+}
+
+impl<R: usvg::FontResolver> Fonts<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            missing: Mutex::default(),
+        }
+    }
+
+    fn warning(&self) -> Option<String> {
+        let missing = self.missing.lock().unwrap();
+        if missing.no_font {
+            return Some("找不到可用字体，PNG 中的文字未绘制".to_owned());
+        }
+        if missing.chars.is_empty() {
+            return None;
+        }
+        let sample: String = missing.chars.iter().take(8).collect();
+        Some(format!(
+            "系统字体缺少「{sample}」等字符，PNG 中显示为空白。安装覆盖这些字符的字体（如 Noto Sans CJK）后重新渲染"
+        ))
+    }
+}
+
+fn is_invisible(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
+}
+
+impl<R: usvg::FontResolver> usvg::FontResolver for Fonts<R> {
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        let key = self.inner.select_font(font);
+        if key.is_none() {
+            self.missing.lock().unwrap().no_font = true;
+        }
+        key
+    }
+
+    fn select_fallback(
+        &self,
+        c: char,
+        font: &usvg::Font,
+        used: &[usvg::FontKey],
+    ) -> Option<usvg::FontKey> {
+        let key = self.inner.select_fallback(c, font, used);
+        if key.is_none() && !is_invisible(c) {
+            self.missing.lock().unwrap().chars.insert(c);
+        }
+        key
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        self.inner.load(key)
+    }
+}
+
+fn rasterize(svg: &str, fonts: &dyn usvg::FontResolver) -> Result<(f32, f32, Vec<u8>)> {
     let options = usvg::Options {
         font_size: 16.0,
         ..Default::default()
     };
-    let fonts = usvg::FontdbResolver::system();
     let resolvers = usvg::Resolvers {
-        font: &fonts,
+        font: fonts,
         // 禁止 resvg 根据图中的路径读取本地文件。
         image_href: usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _, _| None),
@@ -82,40 +185,160 @@ fn rasterize(svg: &str) -> Result<(f32, f32, Vec<u8>)> {
     Ok((w, h, png))
 }
 
-fn main() -> Result<()> {
-    let Some(theme) = theme::from_args()? else {
-        return Ok(());
-    };
+fn draw(source: &str, theme: &theme::Theme) -> Result<Drawn> {
     // UTF-8 每个 UTF-16 编码单元最多占 3 字节，精确字符限制由 Pele 检查。
-    let mut source = String::new();
-    io::stdin().take(60_001).read_to_string(&mut source)?;
     ensure!(
         source.len() <= 60_000,
         "Mermaid input exceeds the 20000 character limit"
     );
-    let diagram = render(&source, &theme)?;
-    let (width, height, png) = rasterize(&diagram.svg)?;
+    let diagram = render(source, theme)?;
+    let fonts = Fonts::new(usvg::FontdbResolver::system());
+    let (width, height, png) = rasterize(&diagram.svg, &fonts)?;
+    Ok(Drawn {
+        kind: diagram.kind,
+        svg: diagram.svg,
+        width,
+        height,
+        png,
+        warning: fonts.warning(),
+    })
+}
 
-    let dir = tempfile::Builder::new()
-        .prefix("pele-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
-    let path = dir.path().join("diagram.svg");
-    let url = Url::from_file_path(&path).map_err(|_| anyhow!("临时目录必须是绝对路径"))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(diagram.svg.as_bytes())?;
+/// 返回本用户专用的输出目录。系统临时目录可能被其他用户共享，须确认归属和权限。
+fn output_dir() -> Result<PathBuf> {
+    // SAFETY: geteuid 没有前置条件，也不会失败。
+    let uid = unsafe { libc::geteuid() };
+    let dir = std::env::temp_dir().join(format!("pele-{uid}"));
+    match DirBuilder::new().mode(0o700).create(&dir) {
+        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
+            return Err(err).with_context(|| format!("无法创建 {}", dir.display()));
+        }
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(&dir)?;
+    ensure!(
+        meta.file_type().is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0,
+        "{} 不是当前用户独占的目录",
+        dir.display()
+    );
+    Ok(dir)
+}
+
+/// 先写临时文件再改名，同名文件始终完整。
+fn publish(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf> {
+    let mut file = tempfile::Builder::new().prefix(".tmp-").tempfile_in(dir)?;
+    file.write_all(data)?;
+    let path = dir.join(name);
+    file.persist(&path)?;
+    Ok(path)
+}
+
+/// 按修改时间保留最新的输出文件。清理失败不影响本次结果。
+fn prune(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            meta.is_file()
+                .then_some(())
+                .and(meta.modified().ok())
+                .map(|modified| (modified, entry.path()))
+        })
+        .collect();
+    if files.len() <= KEEP_FILES {
+        return;
+    }
+    files.sort_unstable_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    let now = SystemTime::now();
+    for (modified, path) in files.into_iter().skip(KEEP_FILES) {
+        if now.duration_since(modified).is_ok_and(|age| age >= MIN_AGE) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn file_url(path: &Path) -> Result<Url> {
+    Url::from_file_path(path).map_err(|_| anyhow!("临时目录必须是绝对路径"))
+}
+
+fn deliver(drawn: Drawn) -> Result<()> {
+    let dir = output_dir()?;
+    let hash = hex(&Sha256::digest(drawn.svg.as_bytes())[..16]);
+    let svg = publish(&dir, &format!("{hash}.svg"), drawn.svg.as_bytes())?;
+    let png = match publish(&dir, &format!("{hash}.png"), &drawn.png) {
+        Ok(png) => png,
+        Err(err) => {
+            let _ = fs::remove_file(&svg);
+            return Err(err);
+        }
+    };
     let response = json!({
-        "type": diagram.kind, "width": width, "height": height,
-        "png": STANDARD.encode(png), "url": url.as_str(),
+        "type": drawn.kind, "width": drawn.width, "height": drawn.height,
+        "png": STANDARD.encode(&drawn.png), "url": file_url(&svg)?.as_str(),
+        "pngUrl": file_url(&png)?.as_str(), "warning": drawn.warning,
     });
-    let mut out = io::stdout().lock();
-    serde_json::to_writer(&mut out, &response)?;
-    out.flush()?;
-    // 只有接收方成功拿到结果后才保留 SVG，其余路径由 TempDir 清理。
-    let _ = dir.keep();
+    let sent = (|| {
+        let mut out = io::stdout().lock();
+        serde_json::to_writer(&mut out, &response)?;
+        out.flush()
+    })();
+    // 只有接收方成功拿到结果后才保留文件。
+    if let Err(err) = sent {
+        let _ = fs::remove_file(&svg);
+        let _ = fs::remove_file(&png);
+        return Err(err.into());
+    }
+    prune(&dir);
     Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn run() -> Result<(), Failure> {
+    let Some(theme) = theme::from_args().map_err(Failure::other)? else {
+        return Ok(());
+    };
+    let mut source = String::new();
+    io::stdin()
+        .take(60_001)
+        .read_to_string(&mut source)
+        .map_err(|err| Failure::other(err.into()))?;
+    let drawn = draw(&source, &theme).map_err(Failure::invalid)?;
+    deliver(drawn).map_err(Failure::other)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failure { code, error }) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_text_without_any_font() {
+        let fonts = Fonts::new(usvg::FontdbResolver::default());
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><text y="15">A</text></svg>"#;
+        rasterize(svg, &fonts).unwrap();
+        assert!(fonts.warning().unwrap().contains("找不到可用字体"));
+    }
+
+    #[test]
+    fn ignores_svg_without_text() {
+        let fonts = Fonts::new(usvg::FontdbResolver::default());
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="10" height="10"/></svg>"#;
+        rasterize(svg, &fonts).unwrap();
+        assert_eq!(fonts.warning(), None);
+    }
 }
