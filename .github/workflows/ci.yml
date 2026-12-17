@@ -17,7 +17,7 @@ jobs:
         include:
           - { runner: ubuntu-24.04, platform: Linux-x86_64 }
           - { runner: ubuntu-24.04-arm, platform: Linux-aarch64 }
-          - { runner: macos-14, platform: Darwin-arm64 }
+          - { runner: macos-15, platform: Darwin-arm64 }
           - { runner: macos-15-intel, platform: Darwin-x86_64 }
     runs-on: ${{ matrix.runner }}
     steps:
